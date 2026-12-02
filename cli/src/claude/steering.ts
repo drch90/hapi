@@ -39,7 +39,8 @@ export class ClaudeSteering {
     constructor(
         private readonly session: Session,
         private readonly flush: () => Promise<void>,
-        private readonly onAcknowledged?: (localId: string, nativePromptUuid: string) => void
+        private readonly onAcknowledged?: (localId: string, nativePromptUuid: string) => void,
+        private readonly hasPendingDecision: () => boolean = () => false
     ) {}
 
     setTarget(target: ClaudeSteerTarget | null): void {
@@ -56,7 +57,7 @@ export class ClaudeSteering {
         return this.target === target;
     }
 
-    steer(localId: string): Promise<ClaudeSteerResult> {
+    steer(localId: string, automatic = false): Promise<ClaudeSteerResult> {
         const { session, target } = this;
         const existing = this.deliveries.get(localId);
         if (existing) {
@@ -85,7 +86,7 @@ export class ClaudeSteering {
         const delivery: Delivery = { reservation, uuid: messageUuid(session.client.sessionId, localId), sent: false };
         this.deliveries.set(localId, delivery);
 
-        const work = this.dispatch(localId, delivery, target, guidance);
+        const work = this.dispatch(localId, delivery, target, guidance, automatic);
         this.dispatches.add(work);
         void work.finally(() => this.dispatches.delete(work));
         return work;
@@ -110,7 +111,7 @@ export class ClaudeSteering {
         }
     }
 
-    private async dispatch(localId: string, delivery: Delivery, target: ClaudeSteerTarget, guidance: string): Promise<ClaudeSteerResult> {
+    private async dispatch(localId: string, delivery: Delivery, target: ClaudeSteerTarget, guidance: string, automatic: boolean): Promise<ClaudeSteerResult> {
         try {
             if (!await this.session.client.setSteerDeliveryState([localId], 'dispatching')) {
                 this.hold(localId, delivery);
@@ -119,6 +120,12 @@ export class ClaudeSteering {
             if (delivery.reservation.state !== 'dispatching' || !this.matches(target)) {
                 await this.restore(localId, delivery);
                 return { steered: false, error: 'The active Claude turn changed before dispatch' };
+            }
+            // The Hub default must not answer an approval or question for the
+            // user, including one opened while the dispatch state was saved.
+            if (automatic && this.hasPendingDecision()) {
+                await this.restore(localId, delivery);
+                return { steered: false, error: 'A decision is pending' };
             }
             // Once a write is attempted, failure is ambiguous. Only a matching
             // --replay-user-messages echo may stamp the hub row consumed.

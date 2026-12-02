@@ -161,17 +161,6 @@ async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
         return
     }
 
-    if (target.flavor === 'hermes') {
-        const { runHermes } = await import('@/hermes/runHermes')
-        await runHermes({
-            ...base,
-            startingMode: 'remote',
-            permissionMode: base.permissionMode === 'acceptEdits' ? 'acceptEdits' : 'default',
-            model: target.model ?? undefined
-        })
-        return
-    }
-
     if (target.flavor === 'agy') {
         const { runAgy } = await import('@/agy/runAgy')
         await runAgy({
@@ -277,10 +266,6 @@ export async function prepareLocalResume(api: ApiClient, target: LocalResumeTarg
 
     if (target.active && target.controlledByUser) {
         throw new Error(`Session is already controlled by a local terminal (/sessions/${target.sessionId})`)
-    }
-
-    if (target.flavor === 'hermes' && target.active) {
-        throw new Error('Hermes is already active. Continue in HAPI Web, or stop it before resuming from this terminal.')
     }
 
     // AGY is remote-only with per-turn spawns: an in-flight turn cannot

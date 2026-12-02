@@ -50,6 +50,8 @@ export const RPC_METHODS = {
     ListPiModelsForMachine: 'listPiModelsForMachine',
     ListCodexSessions: 'listCodexSessions',
     ListLocalSessions: 'listLocalSessions',
+    /** Cursor-only: ACP verify + legacy→ACP transplant before creating a HAPI row. */
+    PrepareCursorImport: 'prepareCursorImport',
     ArchiveCodexSession: 'archiveCodexSession',
     ListCursorModels: 'listCursorModels',
     ListPiModels: 'listPiModels',
@@ -60,8 +62,6 @@ export const RPC_METHODS = {
     ListOpencodeModelsForCwd: 'listOpencodeModelsForCwd',
     ListGrokModelsForCwd: 'listGrokModelsForCwd',
     ListGrokModels: 'listGrokModels',
-    ListHermesModels: 'listHermesModels',
-    ListHermesModelsForCwd: 'listHermesModelsForCwd',
     ListGrokReasoningEffortOptions: 'listGrokReasoningEffortOptions',
     ListCopilotModelsForCwd: 'listCopilotModelsForCwd',
     ListCopilotModels: 'listCopilotModels',

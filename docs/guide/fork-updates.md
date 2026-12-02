@@ -4,6 +4,57 @@ This page records upstream synchronization and deployment of the local extension
 in this fork. Build from source to include them; see
 [deployment](./deployment.md#upgrading-a-source-build-with-pm2).
 
+## 2026-12-03: upstream v0.37.0 and Hermes removal
+
+Merged [upstream v0.37.0](https://github.com/tiann/hapi/releases/tag/v0.37.0)
+(`146ad70e`) into `android-session-parity` from local tip `90377de7`.
+The [50 upstream commits since v0.36.7](https://github.com/tiann/hapi/compare/v0.36.7...v0.37.0)
+include v0.36.8. The previous tip is retained at
+`backup/pre-upstream-v0.37.0-20261203`.
+
+Hermes support was removed at the operator's request: its CLI command and
+runtime, launch/resume registration, model discovery endpoints and pickers,
+protocol entries, Android controls, tests and generated fixtures are gone.
+Historical records below still describe the earlier Hermes integration.
+All other local extensions remain. The four original uncommitted Antigravity
+PTY/transcript files retain their exact contents and remain outside the merge
+commit. This update was not pushed or deployed.
+
+### Integrated changes
+
+| Area | Result |
+| --- | --- |
+| Session groups | Newly spawned peers appear under their group leader in the Web session list, with group dissolution and the upstream group-leader skill. Existing sessions are not backfilled; this upstream grouping UI is Web-only. |
+| Follow-up messages and defaults | The Hub offers a Queue/Steer default used by updated Web/iOS clients and forwarded peer replies. Web New Session takes initial model/permission choices from Hub defaults. Local Antigravity Auto/Plan modes and model/effort controls remain available. |
+| Web | Configurable chat shortcuts, a resizable files column, runner disk usage, clearer Markdown emphasis, improved terminal restoration and session highlighting are included. Local math rendering, file/media actions, references, scheduling, search and transcript inspection remain. |
+| Agents | Cursor local-session imports and question/edit fixes, Codex child-history timing and per-file patch views, Kimi text-delta fixes and DSH resume/deduplication improvements are included. Antigravity keeps its native PTY driver, steering, permissions, commands and usage recovery alongside the updated ACP MCP bridge, system prompt, images and sign-in handling. |
+| Delivery guarantees | Claude retains UUID/native-echo confirmation and uncertain-delivery handling; the upstream automatic-steer guard also keeps prompts queued if a decision opens during dispatch. OpenCode retains its native inbox version gate. Antigravity image attachments survive local configuration-command barriers and `/plan` prompts. |
+| Native clients | Upstream account quotas, response sharing and Cursor retry settings are included. Android retains local media/files, grouping, references, scheduling, notifications and context controls. |
+| Distribution | Only the existing Android APK workflow remains, byte-for-byte unchanged, including fixed signing and the increasing version-code sequence. |
+
+### Verification
+
+Checks used the pinned **Bun 1.4.4** and isolated test homes/servers.
+
+| Check | Result |
+| --- | --- |
+| Frozen dependency install and root typecheck | Passed; CLI, Web, hub and relay typechecks passed. |
+| CLI suite | 6,481 passed and 46 skipped in the full run. Cursor permission and OpenCode scanner retries passed all 46 focused cases after removing root DAC bypass. Four difftastic cases remain limited by the host's glibc. |
+| Hub suite | 2,398 passed and three optional real-agent cases skipped in the full run. The two remaining assertions were updated for the upstream optional steering argument; all 38 focused steering/lifecycle cases then passed. |
+| Web, shared and relay suites | 5,123 / 642 / 118 passed. Web retains one expected failure. |
+| Runner integration | 25 passed, one skipped, using isolated temporary processes and a temporary hub. |
+| Claude wire contract | All 49 tests passed after runner integration completed. That integration suite temporarily changes `cli/package.json`; run the two suites sequentially. No golden changes were needed beyond the upstream merge. |
+| Browser regressions | 223 passed in the full Chromium run. The touch-history case began its gesture during the epoch-reset tail sync; its setup now waits for the replacement rows to render. All three consecutive focused runs then passed, retaining the pull-threshold and release-to-load assertions. |
+| Fixtures | 96 chat, 14 SSE and 15 pagination fixtures plus the mode catalog regenerated. The generator pruned the three Hermes chat fixtures; a second generation had no drift. |
+| Builds | CLI, Web, embedded assets, hub, website and documentation passed. |
+| Android static checks | Removed API signatures/callers, conflict resolutions and regression sources inspected. All four locales have 886 matching resource keys, valid XML, unique names and matching placeholders. All 104 non-Hermes files added locally since v0.36.7 remain. |
+
+The unchanged bundled difftastic requires `GLIBC_2.32`, `GLIBC_2.33` and
+`GLIBC_2.34`; this host provides glibc 2.31. The full CLI suite is therefore
+not reported as green. Android/iOS compilation and native conformance remain
+unverified. No Android Gradle tasks, native tests, lint, SDK setup, emulators
+or remote CI ran for this local merge.
+
 ## 2026-11-24: upstream v0.36.7
 
 Merged [upstream v0.36.7](https://github.com/tiann/hapi/releases/tag/v0.36.7)

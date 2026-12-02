@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'bun:test'
 import {
-    Capabilities,
     Flavors,
     getFlavorLabel,
     getPermissionModesForFlavor,
@@ -32,7 +31,7 @@ describe('flavor registry', () => {
     // The agent selectors list flavors in this order.
     test('AGENT_FLAVORS keeps its order', () => {
         expect([...AGENT_FLAVORS]).toEqual([
-            'agy', 'claude', 'codex', 'dsh', 'copilot', 'cursor', 'gemini', 'grok', 'hermes', 'kimi', 'opencode', 'pi'
+            'agy', 'claude', 'codex', 'dsh', 'copilot', 'cursor', 'gemini', 'grok', 'kimi', 'opencode', 'pi'
         ])
     })
 
@@ -47,8 +46,8 @@ describe('flavor registry', () => {
 
 describe('capability queries', () => {
     test.each(AGENT_FLAVORS)('%s: the convenience queries agree with hasCapability', (flavor) => {
-        expect(supportsModelChange(flavor)).toBe(hasCapability(flavor, Capabilities.ModelChange))
-        expect(supportsEffort(flavor)).toBe(hasCapability(flavor, Capabilities.Effort))
+        expect(supportsModelChange(flavor)).toBe(hasCapability(flavor, 'model-change'))
+        expect(supportsEffort(flavor)).toBe(hasCapability(flavor, 'effort-change'))
     })
 })
 
@@ -107,7 +106,7 @@ describe('YOLO toggle migration', () => {
 
 describe('unregistered flavors', () => {
     test.each(UNREGISTERED)('%p falls back to the neutral record', (flavor) => {
-        expect(hasCapability(flavor, Capabilities.ModelChange)).toBe(false)
+        expect(hasCapability(flavor, 'model-change')).toBe(false)
         expect(supportsModelChange(flavor)).toBe(false)
         expect(supportsEffort(flavor)).toBe(false)
         expect(getFlavorLabel(flavor)).toBe('Unknown')
@@ -189,17 +188,6 @@ describe('getPermissionModeOptionsForFlavor', () => {
 
 
 describe('local agent capabilities after the trait migration', () => {
-    test('Hermes keeps model selection, native approvals and steering without YOLO or effort', () => {
-        expect(getFlavorLabel('hermes')).toBe('Hermes')
-        expect(supportsModelChange('hermes')).toBe(true)
-        expect(supportsEffort('hermes')).toBe(false)
-        expect(getPermissionModesForFlavor('hermes')).toEqual(['default', 'acceptEdits'])
-        expect(getPermissionReplyStyle('hermes', 'write_file')).toBe('decision')
-        expect(usesSharedPermissionModeState('hermes')).toBe(true)
-        expect(resolveHapiYoloPermissionMode('hermes')).toBeNull()
-        expect(getYoloToggleMigrationMode('hermes')).toBeNull()
-        expect(isSteeringSupportedForSession({ flavor: 'hermes' })).toBe(true)
-    })
 
     test('Antigravity keeps native Auto and Plan with runtime-gated steering', () => {
         expect(getPermissionModesForFlavor('agy')).toEqual(['request-review', 'auto', 'plan', 'always-proceed'])

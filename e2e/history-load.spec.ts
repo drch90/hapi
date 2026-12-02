@@ -608,6 +608,9 @@ test('touch pull shows staged feedback and loads older on release', async ({ pag
         window.__probe.requests.filter((request) => request.direction === 'before').length
     )).toBe(1)
     await expect(page.getByText('Loading…', { exact: true })).toBeHidden()
+    // An epoch reset hides the older-page spinner while the latest tail still
+    // syncs. Wait for the replacement rows before beginning a new gesture.
+    await expect(page.getByText(`Fixture message 1001 ${'x'.repeat(400)}`, { exact: true })).toBeVisible()
 
     const dispatchTouch = async (type: 'touchstart' | 'touchmove' | 'touchend', clientY: number) => {
         await viewport.evaluate((element, eventInit) => {

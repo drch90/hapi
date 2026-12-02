@@ -65,7 +65,7 @@ object NewSessionLogic {
      * `web/src/lib/codexFamilyPermissionAgents.ts`).
      */
     fun usesNativePermissionSelect(flavor: String?): Boolean =
-        flavor == "agy" || flavor == "hermes" || flavor == "claude" || flavor == "grok" || usesCodexFamilyPermissionModes(flavor)
+        flavor == "agy" || flavor == "claude" || flavor == "grok" || usesCodexFamilyPermissionModes(flavor)
 
     /**
      * Flavors whose create-form permission choice lives in the single
@@ -163,7 +163,7 @@ object NewSessionLogic {
     fun buildSpawnRequest(form: NewSessionForm, codexFastTierVisible: Boolean): SpawnSessionRequest {
         val agent = form.agent
         val resolvedModel = when {
-            agent in listOf("agy", "claude", "codex", "hermes") && form.model != "auto" -> form.model.trim().takeIf { it.isNotEmpty() }
+            agent in listOf("agy", "claude", "codex") && form.model != "auto" -> form.model.trim().takeIf { it.isNotEmpty() }
             else -> null
         }
         return SpawnSessionRequest(

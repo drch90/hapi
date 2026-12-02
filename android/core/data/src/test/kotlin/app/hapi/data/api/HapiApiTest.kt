@@ -109,6 +109,16 @@ class HapiApiTest {
 
     private fun lastRequestBody() = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
 
+    @Test fun cursorRetryUpdateSendsOnlyTheFlagAndReturnsTheHubState() {
+        server.enqueue(ok("""{"autoBridgeTransientModelErrors":false}"""))
+        val confirmed = runBlocking { session.api.setCursorAutoRetry(true) }
+        assertEquals(false, confirmed.autoBridgeTransientModelErrors)
+        val req = server.takeRequest()
+        assertEquals("PUT", req.method)
+        assertEquals("/api/hub-settings", req.path)
+        assertEquals("""{"autoBridgeTransientModelErrors":true}""", req.body.readUtf8())
+    }
+
     @Test
     fun `startup requests outlast hub budgets without changing ordinary request timeouts`() = runBlocking {
         val timeouts = mutableListOf<Int>()
@@ -120,39 +130,16 @@ class HapiApiTest {
             }.build()
         try {
             val api = HapiApi(server.url("/"), client)
-            server.enqueue(ok("""{"success":true,"availableModels":[]}"""))
-            api.getMachineHermesModels("m1", "/workspace")
-            server.enqueue(ok("""{"type":"success","sessionId":"s1"}"""))
-            api.spawnSession("m1", SpawnSessionRequest("/workspace", agent = "hermes"))
             server.enqueue(ok("""{"sessionId":"s1"}"""))
             api.resumeSession("s1", null)
             server.enqueue(ok("""{"type":"success","sessionId":"s2"}"""))
             api.spawnSession("m1", SpawnSessionRequest("/workspace", agent = "claude"))
-            assertTrue(timeouts[0] > 75_000)
-            assertTrue(timeouts[1] > 75_000)
-            assertTrue(timeouts[2] > 75_000 + 15_000 + 60_000)
-            assertEquals(60_000, timeouts[3])
+            assertTrue(timeouts[0] > 60_000 + 15_000 + 60_000)
+            assertEquals(60_000, timeouts[1])
         } finally {
             client.connectionPool.evictAll()
             client.dispatcher.executorService.shutdown()
         }
-    }
-
-    @Test
-    fun `Hermes discovery preserves workspace provider ids refresh flag and auth`() = runBlocking {
-        val response = """{"success":true,"currentModelId":"custom:office:qwen:32b","availableModels":[{"modelId":"custom:office:qwen:32b","name":"qwen:32b","providerLabel":"Office"}]}"""
-        server.enqueue(ok(response))
-        val machine = session.api.getMachineHermesModels("m1", "/workspace/project + one", true)
-        val request = server.takeRequest()
-        assertEquals("/api/machines/m1/hermes-models", request.requestUrl!!.encodedPath)
-        assertEquals("/workspace/project + one", request.requestUrl!!.queryParameter("cwd"))
-        assertEquals("true", request.requestUrl!!.queryParameter("refresh"))
-        assertEquals("Bearer $jwt", request.getHeader("Authorization"))
-        assertEquals("custom:office:qwen:32b", machine.availableModels!!.single().modelId)
-        server.enqueue(ok(response))
-        val current = session.api.getSessionHermesModels("s1", false)
-        assertEquals("/api/sessions/s1/hermes-models?refresh=false", server.takeRequest().path)
-        assertEquals("custom:office:qwen:32b", current.currentModelId)
     }
 
     @Test
@@ -538,6 +525,29 @@ class HapiApiTest {
         assertEquals("Bearer $jwt", request.getHeader("Authorization"))
         assertNull(summary.range.from)
         assertEquals(12L, summary.totals.totalTokens)
+    }
+
+    @Test
+    fun `usage quotas decode arbitrary agents and force refresh only on request`() {
+        val response = """
+            {"machines":[{"machineId":"m","machineName":"runner","supported":true,"accounts":[
+              {"agent":"future-cli","status":"ok","available":true,"creditsLabel":"USD 10","buckets":[
+                {"label":"Monthly","remainingPercent":42.75,"usedPercent":57.25,"resetsAt":1789000000000}
+              ]}
+            ]}]}
+        """.trimIndent()
+        for (refresh in listOf(false, true)) {
+            server.enqueue(ok(response))
+            val quotas = runBlocking { session.api.getUsageQuotas(refresh) }
+            val request = server.takeRequest()
+            assertEquals("/api/usage/quotas" + if (refresh) "?refresh=1" else "", request.path)
+            assertEquals("Bearer $jwt", request.getHeader("Authorization"))
+            val account = quotas.machines.single().accounts.single()
+            assertEquals("future-cli", account.agent)
+            assertEquals("USD 10", account.creditsLabel)
+            assertEquals(42.75, account.buckets.single().remainingPercent)
+            assertEquals(1789000000000L, account.buckets.single().resetsAt)
+        }
     }
 
     @Test

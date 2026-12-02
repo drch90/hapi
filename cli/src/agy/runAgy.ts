@@ -18,6 +18,7 @@ import { listAgyModels } from '@/modules/common/agyModels';
 import { normalizeAgyModelSelection } from './utils/agyModelSelection';
 import { formatAgyConfig, resolveAgyCommand } from './commands';
 import type { AgySession } from './session';
+import { agyImageAttachmentsFor } from './utils/agyPromptContent';
 
 export async function runAgy(opts: {
     startedBy?: 'runner' | 'terminal';
@@ -70,6 +71,7 @@ export async function runAgy(opts: {
         permissionMode: mode.permissionMode,
         model: mode.model,
         effort: mode.effort,
+        ...(mode.imageAttachments?.length ? { imageAttachments: mode.imageAttachments } : {})
     }));
 
     let currentPermissionMode: PermissionMode = opts.permissionMode ?? 'request-review';
@@ -176,7 +178,8 @@ export async function runAgy(opts: {
             const command = resolveAgyCommand(message.content.text);
             const receivedText = command ? message.content.text : formatMessageWithAttachments(message.content.text, message.content.attachments);
             const afterConfigCommand = pendingConfigCommands > 0;
-            const receivedMode: AgyMode = { permissionMode: currentPermissionMode, model: sessionModel, effort: sessionEffort };
+            const imageAttachments = agyImageAttachmentsFor(message.content.attachments);
+            const receivedMode: AgyMode = { permissionMode: currentPermissionMode, model: sessionModel, effort: sessionEffort, ...imageAttachments };
             const enqueue = (text: string, mode: AgyMode) => {
                 if (command) messageQueue.pushIsolated(text, mode, localId);
                 else messageQueue.push(text, mode, localId);
@@ -211,7 +214,7 @@ export async function runAgy(opts: {
                     text = formatMessageWithAttachments(command.prompt, message.content.attachments);
                 }
                 const mode: AgyMode = afterConfigCommand || command?.kind === 'config'
-                    ? { permissionMode: currentPermissionMode, model: sessionModel, effort: sessionEffort }
+                    ? { permissionMode: currentPermissionMode, model: sessionModel, effort: sessionEffort, ...imageAttachments }
                     : receivedMode;
                 if (localId && cancelledInput.has(localId)) return;
                 enqueue(text, mode);

@@ -66,6 +66,7 @@ import app.hapi.protocol.wire.UnregisterDeviceRequest
 import app.hapi.protocol.wire.UpdateSessionSummaryRequest
 import app.hapi.protocol.wire.UploadFileRequest
 import app.hapi.protocol.wire.UploadFileResponse
+import app.hapi.protocol.wire.UsageQuotasResponse
 import app.hapi.protocol.wire.UsageSummaryResponse
 import app.hapi.protocol.wire.VisibilityRequest
 import java.io.IOException
@@ -153,14 +154,8 @@ class HapiApi internal constructor(
     /** Normalized hub origin this instance talks to. */
     val hubUrl: String = baseUrl.toString().removeSuffix("/")
 
-    // Hermes cold startup/model discovery has a 75-second Hub RPC budget.
-    // Keep the authenticated transport alive long enough to receive its result.
-    private val hermesStartupClient by lazy {
-        client.newBuilder().readTimeout(90, java.util.concurrent.TimeUnit.SECONDS).build()
-    }
-
     // Resume also waits for the session to become active (15s) and ready (60s)
-    // after spawning (up to 75s for Hermes). The endpoint does not take a flavor.
+    // after spawning. Keep the authenticated transport alive for these stages.
     private val sessionResumeClient by lazy {
         client.newBuilder().readTimeout(165, java.util.concurrent.TimeUnit.SECONDS).build()
     }
@@ -446,6 +441,9 @@ class HapiApi internal constructor(
         )
     }
 
+    suspend fun setCursorAutoRetry(enabled: Boolean): HubSettingsResponse =
+        request("PUT", url("api", "hub-settings").build(), mapOf("autoBridgeTransientModelErrors" to enabled).toJsonBody())
+
     /** `GET /api/features`. */
     override suspend fun getFeatures(): FeaturesResponse =
         request("GET", url("api", "features").build())
@@ -626,13 +624,6 @@ class HapiApi internal constructor(
     override suspend fun getSessionCodexModels(sessionId: String): CodexModelsResponse =
         request("GET", url("api", "sessions", sessionId, "codex-models").build())
 
-    override suspend fun getSessionHermesModels(sessionId: String, refresh: Boolean): app.hapi.protocol.wire.HermesModelsResponse =
-        request("GET", url("api", "sessions", sessionId, "hermes-models").addQueryParameter("refresh", refresh.toString()).build())
-
-    suspend fun getMachineHermesModels(machineId: String, cwd: String, refresh: Boolean = false): app.hapi.protocol.wire.HermesModelsResponse =
-        request("GET", url("api", "machines", machineId, "hermes-models")
-            .addQueryParameter("cwd", cwd).addQueryParameter("refresh", refresh.toString()).build(), client = hermesStartupClient)
-
     // ------------------------------------------------- commands & skills --
 
     /** `GET /api/sessions/:id/slash-commands` (RPC-wrapped: check `success`). */
@@ -672,8 +663,7 @@ class HapiApi internal constructor(
      * not HTTP status — a failed spawn is still HTTP 200 with `type: 'error'`.
      */
     suspend fun spawnSession(machineId: String, spawn: SpawnSessionRequest): SpawnResponse =
-        request("POST", url("api", "machines", machineId, "spawn").build(), spawn.toJsonBody(),
-            client = if (spawn.agent == "hermes") hermesStartupClient else client)
+        request("POST", url("api", "machines", machineId, "spawn").build(), spawn.toJsonBody())
 
     /** Installed/static-configured Agents reported by the selected runner. */
     suspend fun getMachineAgentAvailability(machineId: String): AgentAvailabilityResponse =
@@ -852,6 +842,12 @@ class HapiApi internal constructor(
         val target = url("api", "usage", "summary")
             .addQueryParameter("range", range)
             .addQueryParameter("timeZone", timeZone)
+        return request("GET", target.build())
+    }
+
+    suspend fun getUsageQuotas(refresh: Boolean = false): UsageQuotasResponse {
+        val target = url("api", "usage", "quotas")
+        if (refresh) target.addQueryParameter("refresh", "1")
         return request("GET", target.build())
     }
 

@@ -29,29 +29,6 @@ function createMachine(overrides?: Partial<Machine>): Machine {
 }
 
 describe('machines routes', () => {
-    it('scopes Hermes discovery to online namespace machines and forwards provider metadata', async () => {
-        let visible = true, active = true
-        const calls: unknown[] = []
-        const catalog = { success: true, availableModels: [{ modelId: 'custom:lab:model:v2', providerLabel: 'Lab' }] }
-        const engine = {
-            getMachine: () => createMachine({ active, namespace: visible ? 'default' : 'other' }),
-            getMachineByNamespace: () => visible ? createMachine({ active }) : undefined,
-            listHermesModelsForCwd: async (...args: unknown[]) => { calls.push(args); return catalog }
-        } as unknown as SyncEngine
-        const app = new Hono<WebAppEnv>()
-        app.use('*', async (c, next) => { c.set('namespace', 'default'); await next() })
-        app.route('/api', createMachinesRoutes(() => engine))
-        expect((await app.request('/api/machines/machine-1/hermes-models')).status).toBe(400)
-        const response = await app.request('/api/machines/machine-1/hermes-models?cwd=%2Fworkspace&refresh=true')
-        expect(await response.json()).toEqual(catalog)
-        expect(calls).toEqual([['machine-1', '/workspace', true]])
-        active = false
-        expect((await app.request('/api/machines/machine-1/hermes-models?cwd=%2Fworkspace')).status).not.toBe(200)
-        visible = false
-        active = true
-        expect((await app.request('/api/machines/machine-1/hermes-models?cwd=%2Fworkspace')).status).toBe(403)
-        expect(calls).toHaveLength(1)
-    })
     describe('usage query routes', () => {
         function createUsageApp(engine: Partial<SyncEngine>, namespace = 'default', machineNamespace = namespace) {
             const usageMachine = createMachine({
@@ -851,6 +828,59 @@ describe('machines routes', () => {
         // and copilotAgentMode.
         expect(captured![15]).toBe('pty')
         expect(captured![12]).toBeUndefined()
+    })
+
+    describe('spawn group leader', () => {
+        async function spawnWithParent(
+            sessions: Record<string, { namespace: string; groupLeaderId?: string }>,
+            parentSessionId?: string
+        ): Promise<unknown> {
+            const machine = createMachine()
+            let captured: unknown[] | null = null
+            const engine = {
+                getMachine: () => machine,
+                getMachineByNamespace: () => machine,
+                getSessionByNamespace: (id: string, namespace: string) => {
+                    const row = sessions[id]
+                    return row && row.namespace === namespace
+                        ? { id, namespace, metadata: { groupLeaderId: row.groupLeaderId } }
+                        : undefined
+                },
+                spawnSession: async (...args: unknown[]) => {
+                    captured = args
+                    return { type: 'success', sessionId: 's-1' }
+                }
+            } as unknown as Partial<SyncEngine>
+            const app = new Hono<WebAppEnv>()
+            app.use('*', async (c, next) => { c.set('namespace', 'default'); await next() })
+            app.route('/api', createMachinesRoutes(() => engine as SyncEngine))
+
+            const response = await app.request('/api/machines/machine-1/spawn', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ directory: '/tmp/x', ...(parentSessionId ? { parentSessionId } : {}) })
+            })
+            expect(response.status).toBe(200)
+            // groupLeaderId is the last positional argument, after resumeSessionAt.
+            return captured![18]
+        }
+
+        it('makes an ungrouped parent the leader', async () => {
+            expect(await spawnWithParent({ leader: { namespace: 'default' } }, 'leader')).toBe('leader')
+        })
+
+        it('keeps groups two levels: a member spawn joins the member\'s group', async () => {
+            expect(await spawnWithParent({
+                leader: { namespace: 'default' },
+                member: { namespace: 'default', groupLeaderId: 'leader' }
+            }, 'member')).toBe('leader')
+        })
+
+        it('leaves the session ungrouped when the parent is missing or in another namespace', async () => {
+            expect(await spawnWithParent({}, 'gone')).toBeUndefined()
+            expect(await spawnWithParent({ other: { namespace: 'elsewhere' } }, 'other')).toBeUndefined()
+            expect(await spawnWithParent({ leader: { namespace: 'default' } })).toBeUndefined()
+        })
     })
 
     it('forwards AGY spawns without forcing a starting mode', async () => {

@@ -103,7 +103,7 @@ describe('SyncEngine.steerQueuedMessage', () => {
             )
             const message = store.messages.addMessage(session.id, { text: 'new direction' }, 'claude-local')
             expect(await engine.steerQueuedMessage(session.id, message.id)).toEqual({ status: 'steered', localId: 'claude-local' })
-            expect(steer).toHaveBeenCalledWith(session.id, 'claude-local')
+            expect(steer).toHaveBeenCalledWith(session.id, 'claude-local', undefined)
             expect(store.messages.lookupQueuedMessage(session.id, message.id).status).toBe('queued')
         } finally {
             steer.mockRestore()
@@ -150,7 +150,7 @@ describe('SyncEngine.steerQueuedMessage', () => {
             expect(await engine.steerQueuedMessage(session.id, message.id)).toEqual({
                 status: 'steered', localId: 'original-local'
             })
-            expect(steer).toHaveBeenCalledWith(session.id, 'original-local')
+            expect(steer).toHaveBeenCalledWith(session.id, 'original-local', undefined)
         } finally {
             steer.mockRestore()
             engine.stop()
@@ -297,7 +297,7 @@ describe('SyncEngine.steerQueuedMessage', () => {
 
             expect(result).toEqual({
                 status: 'failed',
-                error: 'Steering is only supported for Antigravity, Claude, Pi, Codex, Cursor ACP, Hermes, and OpenCode sessions',
+                error: 'Steering is only supported for Antigravity, Claude, Pi, Codex, Cursor ACP, and OpenCode sessions',
                 localId: null
             })
         } finally {
@@ -314,7 +314,7 @@ describe('SyncEngine.steerQueuedMessage', () => {
                 { steeringActive: true, controlledByUser: false }, 'default')
             const message = store.messages.addMessage(session.id, { text: 'guidance' }, 'opencode-local')
             expect(await engine.steerQueuedMessage(session.id, message.id)).toEqual({ status: 'steered', localId: 'opencode-local' })
-            expect(steer).toHaveBeenCalledWith(session.id, 'opencode-local')
+            expect(steer).toHaveBeenCalledWith(session.id, 'opencode-local', undefined)
             expect(store.messages.lookupQueuedMessage(session.id, message.id).status).toBe('queued')
         } finally { steer.mockRestore(); engine.stop() }
     })

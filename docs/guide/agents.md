@@ -23,7 +23,6 @@ agent's integration; their supported syntax varies by agent.
 | GitHub Copilot | `hapi copilot` | ACP (`copilot --acp --stdio`) | ✓ | ✓ | `default` `read-only` `safe-yolo` `yolo` | ✓ |
 | Kimi | `hapi kimi` | ACP (`kimi acp`) | ✓ | ✓ | `default` `read-only` `safe-yolo` `yolo` | ✓ |
 | OpenCode | `hapi opencode` | ACP (`opencode acp`) | ✓ | ✓ | `default` `plan` `yolo` | ✓ |
-| Hermes Agent | `hapi hermes` | ACP (`hermes acp`) | — | ✓ | `default` `acceptEdits` | ✓ |
 | DeepSeek Harness | `hapi dsh` | ACP (`dsh --profile acp` or configured server) | — | ✓ | Managed by DSH ACP composition | ✓* |
 | Antigravity (agy) | `hapi agy` | Native interactive terminal (1.5.2+) | — | ✓ | `request-review` `auto` `plan` `always-proceed` | ✓ |
 | Pi | `hapi pi` | `pi --mode rpc` (JSON-line RPC over stdio) | — | ✓ | none (always auto-approve) | ✓ |
@@ -39,13 +38,13 @@ Steer, effort and history controls apply to sessions under remote control. The w
 |-------|:-----:|:-------------:|:-------------:|:------:|:--------------------:|
 | Claude Code | ✓ | ✓ | Fork current point | ✓ | ✓ |
 | Codex | ✓ | ✓ (reasoning effort) | Fork (no rewind) | ✓ | ✓ |
-| Cursor Agent | ✓ (ACP sessions) | — | — | — | — |
+| Cursor Agent | ✓ (ACP sessions) | — | — | — | ✓ |
 | Grok Build | — | ✓ | Probed | — | — |
 | GitHub Copilot | — | ✓ | — | — | — |
 | Kimi | — | ✓ | — | — | — |
 | OpenCode | ✓ | ✓ (reasoning effort) | Probed (OpenCode v2) | — | ✓ |
 | DeepSeek Harness | — | — | — | — | — |
-| Antigravity | ✓ (ACP sessions) | ✓ | — | — | — |
+| Antigravity | ✓ (native terminal and ACP) | ✓ | — | — | — |
 | Pi | ✓ | ✓ | Probed | — | ✓ |
 
 - **Steer** delivers a queued message into the running turn instead of waiting for it to end. See [Composer](./composer.md).
@@ -58,7 +57,7 @@ Source: `STEERING_SUPPORTED_FLAVORS` in `shared/src/modes.ts`, `shared/src/flavo
 
 ### ACP
 
-Most remote integrations speak the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) over stdio through a shared HAPI backend. ACP gives remote sessions bidirectional permission approval, plan/todo updates, question UI, model catalogs, and session resume via `session/load`. Cursor, Grok, Copilot, Kimi, OpenCode, Hermes, and DeepSeek Harness remote sessions all run over ACP. DSH's official ACP server is automation-focused and currently supports committed assistant output, cancellation, one-shot permissions, native session resume via `session/resume`, and per-turn model switching through `session/set_config_option`; it does not provide MCP injection or live tool/reasoning telemetry. Legacy or incompatible DSH ACP servers fall back to a fresh session when native resume is unavailable.
+Most remote integrations speak the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) over stdio through a shared HAPI backend. ACP gives remote sessions bidirectional permission approval, plan/todo updates, question UI, model catalogs, and session resume via `session/load`. Cursor, Grok, Copilot, Kimi, OpenCode, and DeepSeek Harness remote sessions all run over ACP. DSH's official ACP server is automation-focused and currently supports committed assistant output, cancellation, one-shot permissions, native session resume via `session/resume`, and per-turn model switching through `session/set_config_option`; it does not provide MCP injection or live tool/reasoning telemetry. Legacy or incompatible DSH ACP servers fall back to a fresh session when native resume is unavailable.
 
 ### Permission modes
 
@@ -66,7 +65,7 @@ Permission modes are per-agent — each flavor exposes its own set (see the matr
 
 ### Local and remote mode
 
-Work **locally** in the terminal or **remotely** from web/phone, keeping the same conversation when you hand off. The support matrix shows which interfaces each agent offers; DSH, Hermes, Pi, and Antigravity accept input only through HAPI's remote interface.
+Work **locally** in the terminal or **remotely** from web/phone, keeping the same conversation when you hand off. The support matrix shows which interfaces each agent offers; DSH, Pi, and Antigravity accept input only through HAPI's remote interface.
 
 - **Remote → local:** continue in the terminal. If it shows the remote-control screen, press double-space to return to local input.
 - **Local → remote:** send a message from the web UI or phone; HAPI handles the handoff.
@@ -80,7 +79,7 @@ hapi resume                # Interactive picker of resumable sessions on this ma
 hapi resume <session-id>   # Resume a specific HAPI session
 ```
 
-`hapi resume` reopens the conversation on this machine, including active sessions you were using from your phone. Gemini cannot be resumed. DSH resume depends on the configured ACP server: current DSH ACP profiles restore the native session, while a fresh-session-only server starts a new session with a status message. Hermes, Pi, and Antigravity resume with input still controlled from HAPI rather than the terminal.
+`hapi resume` reopens the conversation on this machine, including active sessions you were using from your phone. Gemini cannot be resumed. DSH resume depends on the configured ACP server: current DSH ACP profiles restore the native session, while a fresh-session-only server starts a new session with a status message. Pi and Antigravity resume with input still controlled from HAPI rather than the terminal.
 
 ### Displaying images
 
@@ -202,6 +201,8 @@ hapi cursor --cursor-worktree feature-x    # Cursor-native worktree (named)
 hapi cursor --cursor-add-dir ../shared     # Extra workspace root (repeatable)
 ```
 
+Single-file ACP edits can display the before/after diff even when Cursor delivers it separately from the file path.
+
 ### Permission modes
 
 | Mode | Description |
@@ -214,6 +215,8 @@ hapi cursor --cursor-add-dir ../shared     # Extra workspace root (repeatable)
 | `yolo` | Bypass approval prompts |
 
 Set mode via `--plan` / `--mode` / `--permission-mode` / `--auto-review`, or change from the web UI during a session.
+
+Cursor ACP questions accept the options offered by the agent. Skip leaves the question unanswered; abort cancels it. To provide text outside the listed options, send it as an ordinary chat message (it queues while the question is pending), then choose **Skip** to unblock the turn. The agent receives the text as a follow-up message when the queue drains. Completed question cards retain the selected options.
 
 ### Cursor-native worktree & multi-root
 
@@ -355,58 +358,6 @@ HAPI also exposes Grok's common slash commands, discovers skills from `.grok/ski
 
 If a remote session reports authentication failure, run `grok login --device-auth` on the runner machine and retry.
 
-## Hermes Agent
-
-Hermes sessions use the installed Nous Research Hermes CLI over ACP. Install
-and authenticate Hermes on the runner machine first; HAPI reuses its existing
-configuration and `HERMES_HOME`. Verify ACP availability with `hermes acp --check`.
-Hermes 0.21.3 is the integration baseline.
-
-```bash
-hapi hermes
-hapi hermes --model provider:model --permission-mode acceptEdits
-hapi resume <hapi-session-id>
-```
-
-`HAPI_HERMES_PATH` can select another Hermes executable. Terminal launches show
-remote status; enter messages in HAPI Web/PWA or Android. New Session offers
-Hermes when it is installed. Creation and session settings provide a searchable
-model list grouped by provider, with an explicit refresh action. Creation can
-use the Hermes configured default or a manually entered model ID when discovery
-is unavailable. Custom provider choices retain the complete Hermes ID, such as
-`custom:office:qwen:32b`, so identical model names at different endpoints remain
-distinct. Change model or permission settings between turns. HAPI reads back
-the canonical selection after switching; uncertain outcomes display an error
-and require refreshing the catalog.
-When Hermes reports only the generic `custom` provider after a successful
-switch, HAPI retains the accepted provider choice if the returned model matches.
-
-Supported commands are `/help`, `/model [model ID]`, `/tools`, `/context`,
-`/reset`, `/compress [focus]`, `/version`, and `/steer <guidance>`. Suggestions
-follow the commands advertised by the installed Hermes build. Model changes,
-reset and compression require an idle session. Reset clears the native context
-and compression summarizes it; both keep the HAPI session URL and visible
-conversation history. Live `/steer`, **Send and steer**, and the queue's **Steer**
-button use Hermes' native guidance channel and display its acknowledgement or
-error. When idle, `/steer` sends the guidance as a normal prompt. HAPI retains its
-durable waiting queue; Hermes' separate `/queue` command is not exposed.
-
-`default` asks for edits. `acceptEdits` maps to Hermes' native workspace edit
-policy: workspace and temporary-file edits can proceed automatically, while
-sensitive paths still require approval. HAPI answers native approvals and never
-turns **Allow for session** into a permanent grant. Requests expire in HAPI after
-one minute or when Hermes withdraws them. For one-shot requests, session approval
-applies only to that operation. Hermes' own command policies still apply.
-
-**Stop** cancels the current turn and keeps the conversation available for your
-next message, including after resuming an archived session. Resume loads the
-original conversation on its original machine and preserves the HAPI session
-URL. Missing native history is reported as an error. This integration manages only sessions
-created through HAPI; external history import, local TUI handoff, YOLO, fork,
-and effort controls are unavailable. Android supports Hermes creation, models,
-commands and steering. iOS retains generic conversation/approval support; its
-Hermes creation and model picker UI are not included.
-
 ## DeepSeek Harness
 
 `hapi dsh` uses the shared ACP transport and keeps DSH's runtime outside HAPI. The
@@ -464,13 +415,13 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
 
 ## Other agents
 
-- **Claude Code** (`hapi claude`) — local sessions wrap the native TUI, remote sessions run the `claude` CLI with stream-json input/output. The effort level can change without restarting Claude. With an updated CLI, Hub and client, use a queued message's **Steer** action (or explicit send-and-steer in supported clients) to supply guidance during a remote turn. The current tool finishes normally before the guidance takes effect; ordinary messages stay queued. Unconfirmed guidance is never automatically resent after process failure: check the conversation before explicitly retrying it. [Claude Code docs](https://docs.anthropic.com/en/docs/claude-code)
+- **Claude Code** (`hapi claude`) — local sessions wrap the native TUI, remote sessions run the `claude` CLI with stream-json input/output. The effort level can change without restarting Claude. With an updated CLI, Hub and client, use a queued message's **Steer** action (or explicit send-and-steer in supported clients) to supply guidance during a remote turn. The current tool finishes normally before the guidance takes effect. Clients that follow the Hub default use its Queue/Steer preference; automatic steering keeps messages queued while an approval or question is pending. Unconfirmed guidance is never automatically resent after process failure: check the conversation before explicitly retrying it. [Claude Code docs](https://docs.anthropic.com/en/docs/claude-code)
 - **Codex** (`hapi codex`) — OpenAI's Codex CLI, with terminal/Web control and a dedicated `plan` mode. See [Codex shared sessions](./codex-shared-sessions.md) for resume, terminal-exit behavior, and launch options. [openai/codex](https://github.com/openai/codex)
   The composer remembers and toggles **fast mode** (Codex's fast service tier) for remote sessions. Remote sessions also load the MCP servers configured in your Codex config alongside HAPI's own tools. To use a custom model catalog, set `HAPI_CODEX_MODEL_CATALOG_JSON` to an absolute path (or `~/…`); HAPI passes it to Codex as `model_catalog_json` unless you already pass that setting with `-c`.
 
 - **GitHub Copilot** (`hapi copilot`) — Copilot CLI over ACP (`copilot --acp --stdio`). Remote sessions can pick a reasoning effort in the composer when the active model offers one; HAPI applies it before the next turn through ACP `session/set_config_option`. [GitHub Copilot](https://github.com/features/copilot)
 - **Kimi** (`hapi kimi`) — Moonshot AI's Kimi CLI over ACP (`kimi acp`). Remote sessions can pick a thinking level in the composer when the active model offers one; HAPI applies it before the next turn through ACP `session/set_config_option`. [MoonshotAI/kimi-cli](https://github.com/MoonshotAI/kimi-cli)
-- **OpenCode** (`hapi opencode`) — the open-source OpenCode agent over ACP (`opencode acp`). Mid-turn steering uses concurrent ACP in v1 and the durable native inbox in v2 (2.2.5+). Unconfirmed input stays held for explicit resolution; HAPI never replays it automatically. [opencode.ai](https://opencode.ai)
+- **OpenCode** (`hapi opencode`) — the open-source OpenCode agent over ACP (`opencode acp`). Mid-turn steering uses concurrent ACP in v1 and the durable native inbox in v2 (2.2.5+). Unconfirmed input stays held for explicit resolution; HAPI never replays it automatically. Windows v2 sessions also support native compact and retry status; local sessions can be imported through [Import local sessions](./import-local-sessions.md). [opencode.ai](https://opencode.ai)
 - **Antigravity** (`hapi agy`) — Google's Antigravity CLI, driven through
   its native interactive terminal. Requires **agy 1.5.2 or newer**. HAPI prewarms
   the process when the session opens and reuses it for subsequent turns. Normal
@@ -482,8 +433,9 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   clients, to supply guidance during a running turn. HAPI sends ordinary text
   through the native terminal with immediate delivery enabled. Antigravity
   consumes it at a tool boundary; a background command can continue running.
-  Normal sends remain queued. Only
-  one guidance message can await a native receipt at a time. A delivery without
+  Clients that follow the Hub default use its Queue/Steer preference; explicit
+  Queue keeps prompts for the next turn. Only one guidance message can await
+  a native receipt at a time. A delivery without
   a confirmed receipt stays held for explicit retry or cancellation after failure;
   HAPI never automatically replays it. Steered guidance uses the running turn's
   settings, including when its queued settings differ.
@@ -504,7 +456,11 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   Mode settings apply only to this process and do not rewrite global settings.
 
   MCP servers are loaded natively from `~/.gemini/config/mcp_config.json` or
-  workspace `.agents/mcp_config.json`; HAPI does not inject its own MCP server.
+  workspace `.agents/mcp_config.json`. The native terminal keeps this configuration.
+  The retained ACP transport additionally attaches HAPI self-session tools
+  (`change_title`, `session_job`, `skill_lookup`), appends system instructions,
+  and sends inline images when the agent advertises support, with path references
+  as fallback. Antigravity manifest/plugin skill discovery is also supported.
   [Google Antigravity](https://antigravity.google)
 
   Use HAPI's model and effort controls to change settings. In the web model

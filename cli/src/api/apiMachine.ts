@@ -14,6 +14,7 @@ import {
     ListCodexSessionsRpcRequestSchema,
     ListOpencodeSessionsRpcRequestSchema,
     ListPiSessionsRpcRequestSchema,
+    PrepareCursorImportRpcRequestSchema,
     type ArchiveCodexSessionRpcResponse,
     type AgentAvailabilityResponse,
     type AgentQuotasRequest,
@@ -25,7 +26,8 @@ import {
     type ListPiSessionsRpcResponse,
     type MachineDirectoryEntry,
     type MachineListDirectoryResponse,
-    type PathExistsResponse
+    type PathExistsResponse,
+    type PrepareCursorImportRpcResponse
 } from '@hapi/protocol/apiTypes'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
 import { RUNNER_CAPABILITIES } from '@hapi/protocol'
@@ -38,7 +40,6 @@ import { RpcHandlerManager } from './rpc/RpcHandlerManager'
 import { registerCommonHandlers } from '../modules/common/registerCommonHandlers'
 import { registerWorkspaceFileHandlers } from '../modules/common/workspaceFileHandlers'
 import { setAgyCatalogChangeListener } from '../modules/common/agyModels'
-import { listHermesModelsForCwd } from '../hermes/modelDiscovery'
 import {
     listOpencodeModelsForCwd,
     type ListOpencodeModelsForCwdRequest,
@@ -82,6 +83,7 @@ import { codexLocalSessionSource } from '../modules/common/localSessions/sources
 import { piLocalSessionSource } from '../modules/common/localSessions/sources/pi'
 import { opencodeLocalSessionSource } from '../modules/common/localSessions/sources/opencode'
 import { claudeLocalSessionSource } from '../modules/common/localSessions/sources/claude'
+import { cursorLocalSessionSource } from '../modules/common/localSessions/sources/cursor'
 import { buildSocketIoExtraHeaderOptions } from './hubExtraHeaders'
 import { collectMachineHealth } from '@/utils/machineHealth'
 import { inspectCursorChatStore } from '@/cursor/cursorChatStoreStatus'
@@ -379,14 +381,6 @@ export class ApiMachineClient {
         // resolves symlinks and rejects paths outside the configured root before
         // delegating to the lower-level probe. This intentionally overwrites the
         // earlier registration on the same scoped method name.
-        this.rpcHandlerManager.registerHandler(RPC_METHODS.ListHermesModelsForCwd, async (params: { cwd?: string; refresh?: boolean }) => {
-            const cwd = typeof params?.cwd === 'string' ? params.cwd.trim() : ''
-            if (!cwd) return { success: false, error: 'cwd is required' }
-            const resolved = await this.pathPolicy.resolveForCheck(cwd)
-            if (!this.pathPolicy.isWithinSpawnRoots(resolved)) return { success: false, error: 'Path is outside workspace roots' }
-            return await listHermesModelsForCwd(resolved, params.refresh === true)
-        })
-
         this.rpcHandlerManager.registerHandler<ListOpencodeModelsForCwdRequest, ListOpencodeModelsForCwdResponse>(
             RPC_METHODS.ListOpencodeModelsForCwd,
             async (params) => {
@@ -568,7 +562,13 @@ export class ApiMachineClient {
             }
         )
 
-        for (const source of [codexLocalSessionSource, piLocalSessionSource, opencodeLocalSessionSource, claudeLocalSessionSource]) {
+        for (const source of [
+            codexLocalSessionSource,
+            piLocalSessionSource,
+            opencodeLocalSessionSource,
+            claudeLocalSessionSource,
+            cursorLocalSessionSource
+        ]) {
             registerLocalSessionSource(source)
         }
         registerLocalSessionHandlers({
@@ -577,6 +577,60 @@ export class ApiMachineClient {
             isWithinSpawnRoots: (path) => this.pathPolicy.isWithinSpawnRoots(path),
             isSessionWithinWorkspaceRoots: (session) => this.isLocalSessionWithinWorkspaceRoots(session)
         })
+
+        this.rpcHandlerManager.registerHandler<unknown, PrepareCursorImportRpcResponse>(
+            RPC_METHODS.PrepareCursorImport,
+            async (params) => {
+                const parsed = PrepareCursorImportRpcRequestSchema.safeParse(params)
+                if (!parsed.success) {
+                    const rawUuid = typeof (params as Record<string, unknown> | null)?.uuid === 'string'
+                        ? String((params as Record<string, unknown>).uuid).trim() || 'invalid'
+                        : 'invalid'
+                    return {
+                        success: false,
+                        uuid: rawUuid,
+                        reason: 'internal_error',
+                        message: 'Invalid Cursor import prepare request',
+                        durationMs: 0
+                    }
+                }
+                const workspacePath = typeof parsed.data.workspacePath === 'string' ? parsed.data.workspacePath.trim() : ''
+                if (workspacePath) {
+                    const resolvedCwd = await this.pathPolicy.resolveForCheck(workspacePath)
+                    if (!this.pathPolicy.isWithinSpawnRoots(resolvedCwd)) {
+                        return {
+                            success: false,
+                            uuid: parsed.data.uuid,
+                            reason: 'internal_error',
+                            message: 'Path is outside workspace roots',
+                            durationMs: 0
+                        }
+                    }
+                }
+                // Dynamic import: cursorImportSessions pulls bun:sqlite off the apiMachine hot path.
+                const { prepareCursorImportOnDisk } = await import('../modules/common/cursorImportSessions')
+                const prepared = await prepareCursorImportOnDisk({
+                    uuid: parsed.data.uuid.trim(),
+                    workspacePath: parsed.data.workspacePath ?? null,
+                    home: homedir()
+                })
+                // Prepare may resolve cwd from ACP meta when the request omitted
+                // workspacePath — re-gate the final path against spawn roots.
+                if (prepared.success === true) {
+                    const resolvedCwd = await this.pathPolicy.resolveForCheck(prepared.workspacePath)
+                    if (!this.pathPolicy.isWithinSpawnRoots(resolvedCwd)) {
+                        return {
+                            success: false,
+                            uuid: prepared.uuid,
+                            reason: 'internal_error',
+                            message: 'Path is outside workspace roots',
+                            durationMs: prepared.durationMs
+                        }
+                    }
+                }
+                return prepared
+            }
+        )
     }
 
     private async isLocalSessionWithinWorkspaceRoots(session: { cwd?: string | null }): Promise<boolean> {

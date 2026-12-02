@@ -166,12 +166,13 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
             (logMessage) => toolResultImages.send(session.client, logMessage)
         );
         const steering = new ClaudeSteering(session, () => messageQueue.flush(),
-            (localId, uuid) => recordHistoryPoint(localId, uuid));
+            (localId, uuid) => recordHistoryPoint(localId, uuid),
+            () => permissionHandler.hasPendingRequests());
         this.steering = steering;
         steering.setTarget(null);
         session.steerQueuedMessage = localId => steering.steer(localId);
-        session.client.rpcHandlerManager.registerHandler(RPC_METHODS.SteerQueuedMessage, (data: { localId?: string } | null) =>
-            steering.steer(data?.localId ?? ''));
+        session.client.rpcHandlerManager.registerHandler(RPC_METHODS.SteerQueuedMessage, (data: { localId?: string; automatic?: boolean } | null) =>
+            steering.steer(data?.localId ?? '', data?.automatic === true));
 
         permissionHandler.setOnPermissionRequest((toolCallId: string) => {
             messageQueue.releaseToolCall(toolCallId);

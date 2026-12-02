@@ -47,6 +47,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
+import app.hapi.companion.ui.components.rememberTextShare
 import app.hapi.data.store.ChatHistoryPagingState
 import app.hapi.protocol.chat.AggregatedAssistantMeta
 import app.hapi.protocol.chat.ToolCallBlock
@@ -97,6 +98,7 @@ internal fun ChatTranscript(
     val responseFooters = remember(state.blocks, messageAggregates) {
         buildResponseFooters(state.blocks, messageAggregates)
     }
+    val shareText = rememberTextShare()
     val density = LocalDensity.current
     val estimatedHeight = with(density) { 100.dp.roundToPx() }
     val headerHeight = with(density) { 44.dp.roundToPx() }
@@ -372,7 +374,11 @@ internal fun ChatTranscript(
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 ChatBlockCard(block = row.block, basePath = state.basePath, processSteps = state.processSteps[row.id])
                                 responseFooters[row.id]?.let { footer ->
-                                    ResponseActions(footer, onShowDetails = onShowMessageInfo)
+                                    ResponseActions(
+                                        footer,
+                                        onShowDetails = onShowMessageInfo,
+                                        onShare = { turnShareText(currentState.blocks, row.id)?.let(shareText) },
+                                    )
                                 }
                                 val metadata = remember(row.block, messageAggregates) {
                                     messageMetadataForBlock(row.block, messageAggregates)

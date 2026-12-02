@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import type { ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import os from 'os';
 
@@ -159,6 +160,14 @@ export function releaseRecoveredSpawnDedupe(
   if (!existingSessionId) return;
   spawnSession.onChildExited(existingSessionId);
   existingSessionIdByChildPid.delete(pid);
+}
+
+export function drainChildStdout(child: ChildProcess): void {
+  // The CLI logger writes info and warnings to stdout. When nothing reads a
+  // child's stdout pipe, a wrapper that logs enough blocks once the pipe
+  // buffer fills and stops answering reopens. The runner does not need the
+  // output, so keep the pipe flowing and discard it.
+  child.stdout?.on('data', () => {});
 }
 
 export async function startRunner(options: { workspaceRoots?: string[] } = {}): Promise<void> {
@@ -887,6 +896,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         happyProcess.stderr?.on('data', (data) => {
           stderrTail = appendTail(stderrTail, data);
         });
+        drainChildStdout(happyProcess);
 
         let spawnErrorBeforePidCheck: Error | null = null;
         const captureSpawnErrorBeforePidCheck = (error: Error) => {
@@ -1137,7 +1147,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
                 errorMessage: buildWebhookFailureMessage('timeout')
               });
             })();
-          }, agent === 'hermes' ? Math.max(webhookTimeoutMs, 60_000) : webhookTimeoutMs);
+          }, webhookTimeoutMs);
 
           // Register awaiter
           pidToAwaiter.set(pid, (completedSession) => {
@@ -2234,7 +2244,7 @@ export function buildCliArgs(
   if (agent === 'gemini') {
     throw new Error('Gemini CLI is no longer supported and cannot be launched (Google sunset the consumer Gemini CLI on 2026-06-18).');
   }
-  const agentCommand = agent === 'hermes' ? 'hermes' : agent === 'codex'
+  const agentCommand = agent === 'codex'
     ? 'codex'
     : agent === 'cursor'
       ? 'cursor'

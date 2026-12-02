@@ -5,6 +5,13 @@ import type { SessionEffort, SessionModel } from '@/api/types';
 // modules additionally understand acceptEdits; it is not a native-terminal mode.
 export type PermissionMode = PermissionModeOf<typeof Flavors.agy> | 'acceptEdits';
 
+/** Image attachment metadata traveling with a queued turn until prompt preparation. */
+export type AgyImageAttachment = {
+    path: string;
+    mimeType: string;
+    filename?: string;
+};
+
 /**
  * Per-batch launch config captured at enqueue time. MessageQueue2 batches
  * messages by mode hash, so a prompt queued while the session runs on model A
@@ -16,4 +23,5 @@ export interface AgyMode {
     permissionMode: PermissionMode;
     model?: SessionModel;
     effort?: SessionEffort;
+    imageAttachments?: AgyImageAttachment[];
 }

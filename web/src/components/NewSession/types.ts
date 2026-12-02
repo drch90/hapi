@@ -39,7 +39,6 @@ export const MODEL_OPTIONS: Record<AgentType, { value: string; label: string }[]
         { value: 'auto', label: 'Default' },
     ],
     dsh: [],
-    hermes: [{ value: 'auto', label: 'Default' }],
     cursor: [],
     kimi: [
         { value: 'auto', label: 'Default' },

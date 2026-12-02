@@ -92,7 +92,6 @@ object PermissionModes {
         "kimi" -> GEMINI
         "copilot" -> GEMINI
         "grok" -> GROK
-        "hermes" -> listOf(PermissionMode.Default, PermissionMode.AcceptEdits)
         "opencode" -> OPENCODE
         "dsh" -> emptyList()
         "agy" -> AGY

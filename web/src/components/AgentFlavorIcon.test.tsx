@@ -4,7 +4,7 @@ import { AGENT_FLAVORS } from '@hapi/protocol'
 import { AgentFlavorIcon } from './AgentFlavorIcon'
 
 // Flavors backed by a @lobehub/icons brand logo.
-const LOGO_FLAVORS = AGENT_FLAVORS.filter((f) => f !== 'pi' && f !== 'hermes')
+const LOGO_FLAVORS = AGENT_FLAVORS.filter((f) => f !== 'pi')
 
 function getWrapper(container: HTMLElement): HTMLElement {
     const wrapper = container.querySelector('span')
@@ -13,10 +13,6 @@ function getWrapper(container: HTMLElement): HTMLElement {
 }
 
 describe('AgentFlavorIcon', () => {
-    it('identifies Hermes with its compact badge', () => {
-        const { container } = render(<AgentFlavorIcon flavor="hermes" />)
-        expect(container.textContent).toBe('He')
-    })
     it.each(LOGO_FLAVORS)('renders an inline SVG brand logo for the %s flavor', (flavor) => {
         const { container } = render(<AgentFlavorIcon flavor={flavor} />)
         const svg = container.querySelector('svg')
@@ -30,6 +26,14 @@ describe('AgentFlavorIcon', () => {
             const { container } = render(<AgentFlavorIcon flavor={flavor} />)
             expect(container.querySelector('svg')).not.toBeNull()
         }
+    })
+
+    it('renders the Codex mark in blue without a background tile', () => {
+        const { container } = render(<AgentFlavorIcon flavor="codex" />)
+        const svg = container.querySelector('svg')
+        expect(svg?.getAttribute('fill')).toBe('currentColor')
+        expect(svg?.getAttribute('color')).toBe('#6179F5')
+        expect(svg?.querySelectorAll('path')).toHaveLength(1)
     })
 
     it('renders the Pi logo with transparent, theme-aware coloring', () => {

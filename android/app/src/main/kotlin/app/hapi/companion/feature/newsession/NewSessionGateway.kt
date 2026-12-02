@@ -2,7 +2,6 @@ package app.hapi.companion.feature.newsession
 
 import app.hapi.data.api.HapiApi
 import app.hapi.protocol.wire.CodexModelsResponse
-import app.hapi.protocol.wire.HermesModelsResponse
 import app.hapi.protocol.wire.AgentAvailabilityResponse
 import app.hapi.protocol.wire.AgentModelDirectory
 import app.hapi.protocol.wire.GrokModelsResponse
@@ -35,7 +34,6 @@ interface NewSessionGateway {
     /** `GET /api/machines/:id/codex-models` (RPC-wrapped; 503 `rpc_target_missing` = hide picker). */
     suspend fun codexModels(machineId: String): CodexModelsResponse
     suspend fun agyModels(machineId: String, refresh: Boolean = false): AgentModelDirectory
-    suspend fun hermesModels(machineId: String, cwd: String, refresh: Boolean = false): HermesModelsResponse
 
     /** `GET /api/machines/:id/grok-models?cwd=` (RPC-wrapped) — Auto-mode capability probe. */
     suspend fun grokModels(machineId: String, cwd: String): GrokModelsResponse
@@ -43,9 +41,6 @@ interface NewSessionGateway {
 
 /** Production adapter over the hub's [HapiApi]. */
 class ApiNewSessionGateway(private val api: HapiApi) : NewSessionGateway {
-    override suspend fun hermesModels(machineId: String, cwd: String, refresh: Boolean): HermesModelsResponse =
-        api.getMachineHermesModels(machineId, cwd, refresh)
-
     override suspend fun spawn(machineId: String, request: SpawnSessionRequest): SpawnResponse =
         api.spawnSession(machineId, request)
 

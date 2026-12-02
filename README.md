@@ -1,10 +1,10 @@
 # HAPI
 
-Run official Claude Code / Codex / Cursor Agent / Grok Build / OpenCode / Kimi / Copilot / Antigravity / Pi / DeepSeek Harness / Hermes sessions and control them remotely through native iOS / Android apps, Web / PWA, or Telegram Mini App.
+Run official Claude Code / Codex / Cursor Agent / Grok Build / OpenCode / Kimi / Copilot / Antigravity / Pi / DeepSeek Harness sessions and control them remotely through native iOS / Android apps, Web / PWA, or Telegram Mini App.
 
 > **Why HAPI?** HAPI is a local-first alternative to Happy. See [Why Not Happy?](docs/guide/why-hapi.md) for the key differences.
 
-This fork includes upstream **v0.36.7** with local Hermes, steering, Web and Android extensions preserved. [Build from source](#build-from-source) to use these extensions; the published npm package follows upstream releases. See [Fork updates](docs/guide/fork-updates.md) for the merge, deployment and verification record.
+This fork includes upstream **v0.37.0** with local Antigravity, steering, Web and Android extensions preserved. [Build from source](#build-from-source) to use these extensions; the published npm package follows upstream releases. See [Fork updates](docs/guide/fork-updates.md) for the merge, deployment and verification record.
 
 ## Features
 
@@ -12,7 +12,7 @@ This fork includes upstream **v0.36.7** with local Hermes, steering, Web and And
 - **Shared Codex Sessions** - Use Codex from your terminal and phone at the same time. Requires Codex 0.154.0+. [Usage and limits](docs/guide/codex-shared-sessions.md).
 - **Native First** - HAPI wraps your AI agent instead of replacing it. Same terminal, same experience, same muscle memory.
 - **AFK Without Stopping** - Step away from your desk? Approve AI requests from your phone with one tap.
-- **Your AI, Your Choice** - Claude Code, Codex, Cursor Agent, Grok Build, OpenCode, Kimi, Copilot, Antigravity, Pi, DeepSeek Harness, Hermes—different agents, one unified workflow.
+- **Your AI, Your Choice** - Claude Code, Codex, Cursor Agent, Grok Build, OpenCode, Kimi, Copilot, Antigravity, Pi, DeepSeek Harness—different agents, one unified workflow.
 - **Terminal Anywhere** - Run commands from your phone's browser or desktop web app, directly connected to the working machine.
 - **Voice Control** - Use dictation in native apps, or talk to your AI agent hands-free with the web voice assistant.
 - **Workspace Browser** - Opt-in via one or more `hapi runner start --workspace-root <path>` flags: browse scoped file trees from the web and start sessions in allowed subdirectories.

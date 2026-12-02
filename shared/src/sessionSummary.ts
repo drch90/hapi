@@ -66,6 +66,8 @@ export type SessionSummaryMetadata = {
     promptTitle?: string
     flavor?: string | null
     worktree?: WorktreeMetadata
+    /** Leader of this session's group; absent for leaders and ungrouped sessions. */
+    groupLeaderId?: string
     agentSessionId?: string
     codexImportedAt?: number | null
     lifecycleState?: string
@@ -221,7 +223,6 @@ const AGENT_SESSION_ID_FIELD_BY_FLAVOR: Partial<Record<AgentFlavor, keyof Metada
     gemini: 'geminiSessionId',
     opencode: 'opencodeSessionId',
     grok: 'grokSessionId',
-    hermes: 'hermesSessionId',
     agy: 'agySessionId',
     cursor: 'cursorSessionId',
     kimi: 'kimiSessionId',
@@ -268,6 +269,7 @@ export function toSessionSummaryMetadata(metadata: Metadata | null | undefined):
         promptTitle: metadata.promptTitle,
         flavor: metadata.flavor ?? null,
         worktree: metadata.worktree,
+        groupLeaderId: metadata.groupLeaderId,
         agentSessionId: getSummaryAgentSessionId(metadata),
         codexImportedAt: metadata.codexImportedAt,
         lifecycleState: metadata.lifecycleState,

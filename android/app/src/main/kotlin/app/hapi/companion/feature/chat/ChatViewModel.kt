@@ -4,9 +4,6 @@ import app.hapi.protocol.wire.AgentModelDirectory
 import app.hapi.protocol.wire.AgentEffortDirectory
 import app.hapi.protocol.wire.ProviderModel
 
-import app.hapi.companion.ui.components.HermesModelsUi
-import app.hapi.protocol.wire.HermesModelSummary
-
 import androidx.annotation.MainThread
 import app.hapi.companion.feature.chat.attachments.ComposerAttachments
 import app.hapi.companion.feature.chat.attachments.PrepareResult
@@ -242,7 +239,6 @@ data class SessionConfigUi(
     val effort: String?,
     /** null → hide the effort section. */
     val effortOptions: List<CatalogOption>?,
-    val hermesModels: List<HermesModelSummary> = emptyList(),
     val modelsError: String? = null,
     val configurationDisabled: Boolean = false,
     val collaborationMode: String? = null,
@@ -648,7 +644,6 @@ class ChatViewModel(
     }
 
     private val codexModels = MutableStateFlow<CodexModels>(CodexModels.Idle)
-    private val hermesModels = MutableStateFlow(HermesModelsUi())
 
     private sealed interface SlashFetch {
         data object Idle : SlashFetch
@@ -783,9 +778,8 @@ class ChatViewModel(
         summaryFlow(),
         codexModels,
         combine(configOpPending, dynamicModels) { pending, catalog -> pending to catalog },
-        hermesModels,
-    ) { detail, summary, models, _, hermes ->
-        buildConfigUi(detail, summary, models, hermes)
+    ) { detail, summary, models, _ ->
+        buildConfigUi(detail, summary, models)
     }.stateIn(scope, SharingStarted.Eagerly, buildConfigUi(null, null, CodexModels.Idle))
 
     /**
@@ -2227,8 +2221,7 @@ class ChatViewModel(
 
     /**
      * `POST /permission-mode` with an optimistic detail flip; server truth on
-     * error. Inactive sessions stay switchable (the send path auto-resumes),
-     * except Hermes, which requires an active, idle session. Terminal control
+     * error. Inactive sessions stay switchable (the send path auto-resumes). Terminal control
      * withholds the permission switcher only for Copilot, matching web.
      */
     fun setPermissionMode(mode: PermissionMode) {
@@ -2298,7 +2291,7 @@ class ChatViewModel(
     fun refreshModelOptions() {
         if (currentFlavor() == "codex") codexModels.value = CodexModels.Idle
         if (currentFlavor() in listOf("pi", "opencode", "cursor", "grok", "copilot", "agy")) loadDynamicModels(true)
-        else if (currentFlavor() == "hermes") loadHermesModelOptions(true) else loadModelOptions()
+        else loadModelOptions()
     }
     fun setCollaborationMode(mode: String) {
         if (currentFlavor() != "codex" || mode !in listOf("default", "plan")) return
@@ -2344,7 +2337,6 @@ class ChatViewModel(
     }
     fun loadModelOptions() {
         if (currentFlavor() in listOf("pi", "opencode", "cursor", "grok", "copilot", "agy")) { loadDynamicModels(); return }
-        if (currentFlavor() == "hermes") { loadHermesModelOptions(); return }
         if (currentFlavor() != "codex") return
         if (codexModels.value is CodexModels.Loading || codexModels.value is CodexModels.Loaded) return
         codexModels.value = CodexModels.Loading
@@ -2373,9 +2365,7 @@ class ChatViewModel(
         allowTerminalControl: Boolean = false,
         call: suspend () -> Unit,
     ) {
-        val isHermes = currentFlavor() == "hermes"
         val current = sessionStore.currentDetail(sessionId)
-        if (isHermes && (current?.active != true || current.thinking)) return
         if (!allowTerminalControl && terminalControlled(current)) return
         if (activeRequired && current?.active != true) return
         if (!configOpPending.compareAndSet(expect = false, update = true)) return
@@ -2388,7 +2378,6 @@ class ChatViewModel(
                 call()
                 if (!applyOptimistically) sessionStore.loadSessionDetail(sessionId)
                 if (currentFlavor() in listOf("pi", "opencode", "cursor", "grok", "copilot", "agy")) loadDynamicModels()
-                if (isHermes) loadHermesModelOptions()
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
@@ -2402,23 +2391,9 @@ class ChatViewModel(
         }
     }
 
-    fun refreshHermesModelOptions() { loadHermesModelOptions(refresh = true) }
+    private fun currentConfig() = buildConfigUi(currentDetail(), sessionStore.sessions.value.firstOrNull { it.id == sessionId }, codexModels.value)
 
-    private fun loadHermesModelOptions(refresh: Boolean = false) {
-        if (hermesModels.value.loading || sessionStore.currentDetail(sessionId)?.active != true) return
-        hermesModels.value = hermesModels.value.copy(loading = true, error = null)
-        scope.launch {
-            try {
-                val response = api.getSessionHermesModels(sessionId, refresh)
-                hermesModels.value = HermesModelsUi(response.availableModels.orEmpty(), error = if (response.success) null else response.error ?: "Hermes models unavailable")
-            } catch (cancellation: CancellationException) { throw cancellation }
-            catch (error: Exception) { hermesModels.value = hermesModels.value.copy(loading = false, error = error.message) }
-        }
-    }
-
-    private fun currentConfig() = buildConfigUi(currentDetail(), sessionStore.sessions.value.firstOrNull { it.id == sessionId }, codexModels.value, hermesModels.value)
-
-    private fun buildConfigUi(detail: Session?, summary: SessionSummary?, models: CodexModels, hermes: HermesModelsUi = HermesModelsUi()): SessionConfigUi {
+    private fun buildConfigUi(detail: Session?, summary: SessionSummary?, models: CodexModels): SessionConfigUi {
         val flavor = detail?.metadata?.flavor ?: summary?.metadata?.flavor
         val dynamic = dynamicModels.value
         val selectedProvider = detail?.metadata?.piSelectedModel
@@ -2430,10 +2405,6 @@ class ChatViewModel(
         var effortOptions: List<CatalogOption>? = null
 
         when (flavor) {
-            "hermes" -> {
-                modelOptions = hermes.models.map { CatalogOption(it.modelId, it.name ?: it.modelId) }
-                modelOptionsLoading = hermes.loading
-            }
             "claude" -> {
                 modelOptions = ModelCatalog.claudeModelOptions(model)
                 effort = detail?.effort
@@ -2523,15 +2494,13 @@ class ChatViewModel(
         }
 
         return SessionConfigUi(
-            hermesModels = hermes.models,
-            modelsError = if (flavor == "hermes") hermes.error else dynamic.error,
-            configurationDisabled = configOpPending.value || (flavor == "hermes" && (detail?.active != true || detail.thinking)) ||
+            modelsError = dynamic.error,
+            configurationDisabled = configOpPending.value ||
                 (detail?.agentState?.controlledByUser == true && detail.metadata?.capabilities?.concurrentClients != true),
-            permissionDisabled = configOpPending.value || (flavor == "hermes" && (detail?.active != true || detail.thinking)) ||
+            permissionDisabled = configOpPending.value ||
                 (flavor == "copilot" && terminalControlled(detail)),
             modelDisabled = configOpPending.value || (detail?.agentState?.controlledByUser == true && detail.metadata?.capabilities?.concurrentClients != true) ||
                 (flavor !in listOf("claude", "opencode", "kimi", "gemini") && detail?.active != true) ||
-                (flavor == "hermes" && detail?.thinking == true) ||
                 (flavor == "codex" && models !is CodexModels.Loaded) ||
                 (flavor in listOf("pi", "opencode", "cursor", "grok", "agy") && dynamic.loading) ||
                 (flavor in listOf("pi", "opencode", "cursor", "grok", "agy") && dynamic.error != null),
@@ -2593,7 +2562,7 @@ class ChatViewModel(
             active = detail?.active ?: summary?.active ?: false,
             thinking = detail?.thinking ?: summary?.thinking ?: false,
             steeringAllowed = when (flavor) {
-                "agy", "claude", "hermes" -> detail?.agentState?.steeringActive == true
+                "agy", "claude" -> detail?.agentState?.steeringActive == true
                 else -> true
             },
         )

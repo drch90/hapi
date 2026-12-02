@@ -711,7 +711,6 @@ describe('pingPeer delivery modes', () => {
         { flavor: 'codex' },
         { flavor: 'pi', piSessionId: 'pi-thread' },
         { flavor: 'claude' },
-        { flavor: 'hermes', hermesSessionId: 'hermes-thread' },
         { flavor: 'opencode', opencodeSessionId: 'opencode-thread' },
         { flavor: 'cursor', cursorSessionProtocol: 'acp' as const }
     ])('steers an ackable message in $flavor using its localId', async (metadata) => {
@@ -737,7 +736,6 @@ describe('pingPeer delivery modes', () => {
         { ...active, active: false },
         { ...active, thinking: false, agentState: { steeringActive: false } },
         { ...active, metadata: { flavor: 'claude' }, agentState: { steeringActive: false } },
-        { ...active, metadata: { flavor: 'hermes' }, agentState: { steeringActive: false } },
         { ...active, metadata: { flavor: 'opencode' }, agentState: { steeringActive: false } },
         { ...active, metadata: { flavor: 'opencode' }, agentState: {} },
         { ...active, metadata: { flavor: 'gemini' } },
@@ -765,8 +763,6 @@ describe('pingPeer delivery modes', () => {
         { flavor: 'cursor', steeringActive: undefined },
         { flavor: 'claude', steeringActive: false },
         { flavor: 'claude', steeringActive: undefined },
-        { flavor: 'hermes', steeringActive: false },
-        { flavor: 'hermes', steeringActive: undefined },
         { flavor: 'opencode', steeringActive: false },
         { flavor: 'opencode', steeringActive: undefined }
     ])('does not send to a thinking $flavor peer with steeringActive=$steeringActive', async ({ flavor, steeringActive }) => {

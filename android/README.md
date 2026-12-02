@@ -17,7 +17,8 @@ The app provides sessions/chat, approvals and questions, new sessions,
 attachments, files/Git, Scratchlist, standard dictation, usage/storage,
 settings and encrypted-relay or direct-FCM notifications. Model and permission
 controls follow agent/session capabilities; usage/storage require the owner
-namespace. See the [native app guide](../docs/guide/native-apps.md) for platform
+namespace. Settings → Usage shows session totals and CLI account quotas reported
+by online runners. See the [native app guide](../docs/guide/native-apps.md) for platform
 differences, pairing and features currently available through the web.
 
 - **Sessions:** list long-press and chat overflow share Copy session reference,
@@ -84,14 +85,9 @@ differences, pairing and features currently available through the web.
   paths outside the current session workspace remain inert.
 - **Session configuration:** Codex collaboration/Fast modes, Copilot agent modes
   and capability-dependent permission/model/effort controls. Dynamic catalogs
-  cover Pi (provider-qualified), OpenCode, Cursor, Grok, Copilot, Agy and Hermes;
+  cover Pi (provider-qualified), OpenCode, Cursor, Grok, Copilot and Agy;
   Claude/Gemini have presets. New dynamic controls wait for server confirmation.
   Discovery errors can be retried from the sheet.
-- **Hermes:** creation and session models are searchable by provider/name/full
-  ID, including custom endpoints. Discovery has refresh and error states;
-  creation also accepts a manual model ID or the configured default. Settings
-  changes are idle-only and wait for server confirmation. Native command
-  suggestions and live steering use the same chat and durable queue controls.
 - **Antigravity:** creation and session settings group the machine's native
   model variants and offer only their supported reasoning efforts. Model changes
   preserve a compatible effort or clear it in the same request. Request Review,

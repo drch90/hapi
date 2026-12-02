@@ -106,7 +106,7 @@ describe('isSteeringSupportedForSession', () => {
 })
 
 describe('hasActiveSteeringTurn', () => {
-    it.each(['agy', 'claude', 'codex', 'cursor', 'hermes', 'opencode'])('uses steeringActive rather than thinking for %s', (flavor) => {
+    it.each(['agy', 'claude', 'codex', 'cursor', 'opencode'])('uses steeringActive rather than thinking for %s', (flavor) => {
         expect(hasActiveSteeringTurn({ metadata: { flavor }, thinking: false,
             agentState: { steeringActive: true } })).toBe(true)
         expect(hasActiveSteeringTurn({ metadata: { flavor }, thinking: true,
@@ -149,7 +149,7 @@ describe('steering support table', () => {
     function referenceSupportsSession(metadata?: Metadata | null): boolean {
         if (metadata?.flavor === 'claude' || metadata?.flavor === 'codex'
             || metadata?.flavor === 'opencode' || metadata?.flavor === 'pi') return true
-        if (metadata?.flavor === 'agy' || metadata?.flavor === 'hermes') return true
+        if (metadata?.flavor === 'agy') return true
         if (metadata?.flavor !== 'cursor') return false
         if (metadata.cursorSessionProtocol === 'stream-json') return false
         if (!metadata.cursorSessionProtocol && metadata.cursorSessionId) return false
@@ -157,7 +157,7 @@ describe('steering support table', () => {
     }
 
     const flavors = [
-        'claude', 'codex', 'cursor', 'hermes', 'opencode', 'pi', 'gemini', 'agy', 'unknown', '',
+        'claude', 'codex', 'cursor', 'opencode', 'pi', 'gemini', 'agy', 'unknown', '',
         '__proto__', 'constructor', 'toString', null, undefined,
     ]
     const cursorShapes: Array<Pick<Metadata, 'cursorSessionId' | 'cursorSessionProtocol' | 'agyProtocol'>> = [

@@ -318,6 +318,16 @@ export function createMachinesRoutes(
                 ? resolved.effort
                 : undefined
 
+        // Groups are two levels. A member's spawn joins the member's own group,
+        // so the stored leader is never itself a member. Grouping is display
+        // only: a parent this namespace cannot see leaves the session ungrouped.
+        const parentSession = parsed.data.parentSessionId
+            ? engine.getSessionByNamespace(parsed.data.parentSessionId, namespace)
+            : undefined
+        const groupLeaderId = parentSession
+            ? parentSession.metadata?.groupLeaderId ?? parentSession.id
+            : undefined
+
         const result = await engine.spawnSession(
             machineId,
             parsed.data.directory,
@@ -335,7 +345,9 @@ export function createMachinesRoutes(
             parsed.data.collaborationMode,
             parsed.data.copilotAgentMode,
             startingMode,
-            namespace
+            namespace,
+            undefined, // resumeSessionAt
+            groupLeaderId
         )
         return c.json(result)
     })
@@ -593,22 +605,6 @@ export function createMachinesRoutes(
                 success: false,
                 error: error instanceof Error ? error.message : 'Failed to list Codex models'
             }, 500)
-        }
-    })
-
-    app.get('/machines/:id/hermes-models', async (c) => {
-        const engine = getSyncEngine()
-        if (!engine) return c.json({ success: false, error: 'Not connected' }, 503)
-        const machineId = c.req.param('id')
-        const machine = requireMachine(c, engine, machineId)
-        if (machine instanceof Response) return machine
-        if (!machine.active) return c.json({ success: false, error: 'Machine is offline' }, 409)
-        const cwd = (c.req.query('cwd') ?? '').trim()
-        if (!cwd) return c.json({ success: false, error: 'cwd query parameter is required' }, 400)
-        try {
-            return c.json(await engine.listHermesModelsForCwd(machineId, cwd, c.req.query('refresh') === 'true'))
-        } catch (error) {
-            return c.json({ success: false, error: error instanceof Error ? error.message : 'Hermes model discovery failed' }, 500)
         }
     })
 

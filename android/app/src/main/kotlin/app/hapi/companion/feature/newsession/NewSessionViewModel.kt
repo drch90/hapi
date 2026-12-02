@@ -1,8 +1,5 @@
 package app.hapi.companion.feature.newsession
 
-import app.hapi.companion.ui.components.HermesModelsUi
-import app.hapi.protocol.wire.HermesModelSummary
-
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryBrowserController
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryPath
 import app.hapi.companion.feature.newsession.NewSessionLogic.buildSpawnRequest
@@ -141,7 +138,7 @@ data class NewSessionUiState(
     val agents: List<OptionItem>,
     val agentAvailabilityLoading: Boolean,
     val agentAvailabilityError: String?,
-    /** Null hides the model picker; Hermes has a searchable picker. */
+    /** Null hides the model picker. */
     val modelOptions: List<OptionItem>?,
     val modelsLoading: Boolean,
     val modelsError: String?,
@@ -163,7 +160,6 @@ data class NewSessionUiState(
     val canCreate: Boolean,
     /** Armed after the first Create tap on a missing simple directory. */
     val confirmCreateDirectory: Boolean,
-    val hermesModels: List<HermesModelSummary> = emptyList(),
     val modelsWarning: String? = null,
 )
 
@@ -175,7 +171,7 @@ data class NewSessionUiState(
  *
  * v1 notes (deliberate cuts, mirrored in the option matrix):
  * - model pickers: claude (static presets) + codex (machine catalog; hidden
- *   when the runner lacks the RPC), Antigravity's machine catalog and Hermes.
+ *   when the runner lacks the RPC), and Antigravity's machine catalog.
  *   opencode/grok/copilot/cursor/pi model discovery is TODO — spawn omits
  *   `model` so the agent default applies.
  * - effort: claude static levels; codex/Antigravity effort from the catalog.
@@ -198,8 +194,6 @@ class NewSessionViewModel(
     private val form = MutableStateFlow(NewSessionForm())
     private val prefsData = MutableStateFlow(NewSessionPrefsData())
     private val codexModels = MutableStateFlow<CodexModelsUi>(CodexModelsUi.Hidden)
-    private val hermesModels = MutableStateFlow(HermesModelsUi())
-    private val hermesRefresh = MutableStateFlow(0)
     private val agyModels = MutableStateFlow(AgyModelsUi())
     private val agyRefresh = MutableStateFlow(0)
     private var agyModelPickedByUser = false
@@ -286,23 +280,6 @@ class NewSessionViewModel(
             }
         }
         scope.launch {
-            combine(form, pathExistence, outsideWorkspaceRoots, hermesRefresh) { current, exists, outside, refresh ->
-                Triple(current.machineId, current.trimmedDirectory.takeIf {
-                    current.agent == "hermes" && exists[it] == true && it !in outside
-                }, refresh)
-            }.distinctUntilChanged().collectLatest { (machineId, cwd, refresh) ->
-                hermesModels.value = HermesModelsUi()
-                if (machineId == null || cwd == null) return@collectLatest
-                delay(300)
-                hermesModels.value = HermesModelsUi(loading = true)
-                try {
-                    val result = gateway.hermesModels(machineId, cwd, refresh > 0)
-                    hermesModels.value = HermesModelsUi(result.availableModels.orEmpty(), error = if (result.success) null else result.error ?: strings.modelsFailedDetail.format("Hermes"))
-                } catch (cancellation: CancellationException) { throw cancellation }
-                catch (error: Exception) { hermesModels.value = HermesModelsUi(error = error.message ?: strings.modelsFailedDetail.format("Hermes")) }
-            }
-        }
-        scope.launch {
             prefsData.value = runCatching { prefs.readPrefs() }.getOrDefault(NewSessionPrefsData())
             val draft = runCatching { prefs.readDraft() }.getOrNull()?.let(NewSessionLogic::sanitizeDraft)
             var initial = draft ?: NewSessionForm()
@@ -369,8 +346,8 @@ class NewSessionViewModel(
     val uiState: StateFlow<NewSessionUiState> = combine(
         form,
         machineStore.machines,
-        combine(codexModels, agentAvailability, grokAutoSupport, hermesModels, agyModels) { codex, availability, grokAuto, hermes, agy ->
-            CatalogState(codex, availability, grokAuto, hermes, agy)
+        combine(codexModels, agentAvailability, grokAutoSupport, agyModels) { codex, availability, grokAuto, agy ->
+            CatalogState(codex, availability, grokAuto, agy)
         },
         combine(suggestions, pathExistence, prefsData, outsideWorkspaceRoots, directoryLookupError) {
                 s, exists, stored, outside, lookupError ->
@@ -388,7 +365,7 @@ class NewSessionViewModel(
         initialValue = buildUiState(
             form.value,
             machineStore.machines.value,
-            CatalogState(codexModels.value, agentAvailability.value, grokAutoSupport.value, hermesModels.value, agyModels.value),
+            CatalogState(codexModels.value, agentAvailability.value, grokAutoSupport.value, agyModels.value),
             DirectoryData(emptyList(), emptyMap(), prefsData.value, emptySet(), null),
             SpawnFlags(isSpawning = false, spawnError = null, confirmed = false, machinesSettled = false),
         ),
@@ -405,7 +382,6 @@ class NewSessionViewModel(
         val codex: CodexModelsUi,
         val availability: AgentAvailabilityUi,
         val grokAutoSupported: Boolean?,
-        val hermes: HermesModelsUi = HermesModelsUi(),
         val agy: AgyModelsUi = AgyModelsUi(),
     )
 
@@ -488,7 +464,6 @@ class NewSessionViewModel(
         }
     }
 
-    fun refreshHermesModels() { hermesRefresh.value++ }
     fun refreshAgyModels() { agyRefresh.value++ }
 
     fun setEffort(effort: String) = form.update { it.copy(effort = effort) }
@@ -1082,17 +1057,14 @@ class NewSessionViewModel(
             agentAvailabilityError = availabilityError,
             modelOptions = modelOptions,
             modelsLoading = when (agent) {
-                "hermes" -> catalogs.hermes.loading
                 "agy" -> catalogs.agy.loading || catalogs.agy.machineId != currentForm.machineId
                 else -> agent == "codex" && codex is CodexModelsUi.Loading
             },
             modelsError = when (agent) {
-                "hermes" -> catalogs.hermes.error
                 "agy" -> catalogs.agy.error
                 else -> (codex as? CodexModelsUi.Failed)?.message?.let { strings.modelsFailedDetail.format(it) }
             },
             modelsWarning = catalogs.agy.warning.takeIf { agent == "agy" },
-            hermesModels = catalogs.hermes.models,
             effortOptions = when {
                 agent == "claude" -> NewSessionCatalogs.CLAUDE_EFFORTS
                 agent == "agy" && agyEfforts.isNotEmpty() -> listOf(OptionItem("auto", "Default")) +

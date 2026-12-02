@@ -38,7 +38,7 @@ Choose a supported coding agent from your terminal and control its sessions remo
 - `hapi grok` - Start Grok Build mode. See `src/grok/runGrok.ts`.
 - `hapi copilot` - Start GitHub Copilot mode.
 - `hapi kimi` - Start Kimi mode.
-- `hapi agy` - Start Antigravity through its native interactive terminal (agy 1.5.2+, remote-only). Supports queued-message Steer and explicit Send & steer; ordinary sends remain queued.
+- `hapi agy` - Start Antigravity through its native interactive terminal (agy 1.5.2+, remote-only). Supports queued-message Steer and explicit Send & steer. Clients that follow the Hub default use its Queue/Steer preference for follow-up messages.
   Choose `request-review`, native intelligent `auto`, `plan`, or `always-proceed` at launch or in session settings. Unresolved native permissions appear in HAPI's approval UI.
   HAPI prewarms and reuses the process, streams replies, and confirms input from the native conversation database. Model/effort or bypass changes restart the same conversation; ordinary mode changes use native mode cycling.
   Use `/help`, `/usage` (`/quota`), `/context`, `/compact`, `/clear` (`/new`), `/status`, `/model`, `/effort`, `/plan`, `/auto`, `/default`, and `/permissions`. `/clear` starts new native context while retaining HAPI chat history. Configuration commands use the same session settings as the UI; `/plan <task>` submits that task in Plan mode.
@@ -46,8 +46,7 @@ Choose a supported coding agent from your terminal and control its sessions remo
 - `hapi pi` - Start Pi mode (remote-only).
 - `hapi opencode` - Start OpenCode mode via ACP. See `src/opencode/runOpencode.ts`.
   Note: OpenCode supports local and remote modes; local mode streams via OpenCode plugins.
-  OpenCode 2.x (2.2.5 or newer) remote sessions support the queued-message **Steer** action when the local native API is available. Guidance is admitted to OpenCode's inbox for the running turn; ordinary sends remain queued in HAPI.
-- `hapi hermes` - Start a remote Hermes Agent session through `hermes acp`. Supports `--model`, `--permission-mode default|acceptEdits`, and `hapi resume <hapi-session-id>`; input stays in Web/PWA.
+  OpenCode 2.x (2.2.5 or newer) remote sessions support the queued-message **Steer** action when the local native API is available. Guidance is admitted to OpenCode's inbox for the running turn. Clients that follow the Hub default use its Queue/Steer preference; explicit Queue keeps prompts for the next turn.
 - `hapi dsh` - Start DeepSeek Harness through ACP. See `src/dsh/runDsh.ts`.
   DSH is remote-only and its ACP server must be configured separately.
 - `hapi resume [sessionId]` - List resumable sessions for this machine or resume one locally.
@@ -60,7 +59,7 @@ Choose a supported coding agent from your terminal and control its sessions remo
 
 Peer messages default to `auto`: use the target's live capabilities and turn
 state to steer an active, eligible turn; otherwise queue. Inactive peers require explicit `wake: true`; awakened peers enter the ordinary queue. This applies to every steering-supported
-flavor: remote Claude, Pi, Codex, OpenCode, native Antigravity, Hermes, and Cursor ACP.
+flavor: remote Claude, Pi, Codex, OpenCode, native Antigravity, and Cursor ACP.
 Unsupported agents and legacy Cursor sessions queue instead. Prefer auto for routine collaboration
 when queueing is an acceptable fallback.
 
@@ -69,7 +68,7 @@ important, time-sensitive findings the peer needs to know now, not after its
 current turn: a correction that invalidates its assumptions, a blocker, or a
 result that changes its next action. State why it matters now and what the peer
 should adjust.
-Explicit steer supports remote Antigravity, Claude, Pi, Codex, Cursor ACP, Hermes
+Explicit steer supports remote Antigravity, Claude, Pi, Codex, Cursor ACP
 and OpenCode turns. It rejects unsupported agents, idle targets, and inactive targets
 before sending. It does not abort the current turn or guarantee an immediate
 response. MCP `ping_peer` accepts the same optional
@@ -292,7 +291,6 @@ DSH owns MCP injection, live tool/reasoning telemetry and permission policy.
 - `HAPI_EXPERIMENTAL` - Enable experimental features (true/1/yes).
 - `HAPI_EXTRA_HEADERS_JSON` - JSON object of extra headers to send on CLI → hub requests, e.g. `{"Cookie":"CF_Authorization=..."}`. Can also be set as the `extraHeaders` object in `~/.hapi/settings.json` (environment variable wins).
 - `HAPI_CLAUDE_PATH` - Path to a specific `claude` executable.
-- `HAPI_HERMES_PATH` - Path to the Hermes executable (default: `hermes` on PATH). Hermes uses its own authentication and `HERMES_HOME`.
 - `HAPI_DSH_ACP_COMMAND` - ACP server executable for `hapi dsh` (default: `dsh` with `--profile acp`).
 - `HAPI_DSH_ACP_CONFIG` - Optional config path for the configured DSH ACP server (`--config` with `HAPI_DSH_ACP_COMMAND`, `--patch` overlay on the default official CLI).
 - `HAPI_DSH_ACP_ARGS_JSON` - Optional JSON array of ACP server arguments.

@@ -27,7 +27,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
-import app.hapi.companion.ui.components.HermesModelPicker
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.protocol.catalog.CatalogOption
@@ -52,7 +51,6 @@ fun SessionConfigSheet(
     onSetModel: (String?) -> Unit,
     onSetEffort: (String?) -> Unit,
     onLoadModelOptions: () -> Unit,
-    onRefreshHermesModels: () -> Unit = {},
     onRefreshModels: () -> Unit = onLoadModelOptions,
     onCollaborationMode: (String) -> Unit = {},
     onServiceTier: (String) -> Unit = {},
@@ -67,7 +65,6 @@ fun SessionConfigSheet(
             onSetPermissionMode = onSetPermissionMode,
             onSetModel = onSetModel,
             onSetEffort = onSetEffort,
-            onRefreshHermesModels = onRefreshHermesModels,
             onRefreshModels = onRefreshModels,
             onCollaborationMode = onCollaborationMode,
             onServiceTier = onServiceTier,
@@ -82,7 +79,6 @@ internal fun SessionConfigSheetContent(
     onSetPermissionMode: (PermissionMode) -> Unit,
     onSetModel: (String?) -> Unit,
     onSetEffort: (String?) -> Unit,
-    onRefreshHermesModels: () -> Unit = {},
     onRefreshModels: () -> Unit = {},
     onCollaborationMode: (String) -> Unit = {},
     onServiceTier: (String) -> Unit = {},
@@ -102,9 +98,6 @@ internal fun SessionConfigSheetContent(
             Notice(stringResource(R.string.chat_config_offline_note))
         } else if (config.controlledByUser) {
             Notice(stringResource(R.string.chat_config_terminal_note))
-        }
-        if (config.flavor == "hermes" && config.configurationDisabled && config.active) {
-            Notice(stringResource(R.string.hermes_settings_busy))
         }
 
         if (config.flavor == "codex") {
@@ -156,12 +149,7 @@ internal fun SessionConfigSheetContent(
         }
 
         val modelOptions = config.modelOptions
-        if (config.flavor == "hermes") {
-            SectionTitle(stringResource(R.string.chat_config_model))
-            HermesModelPicker(models = config.hermesModels, selected = config.model, loading = config.modelOptionsLoading,
-                error = config.modelsError, disabled = config.configurationDisabled, onSelect = onSetModel,
-                onRefresh = onRefreshHermesModels)
-        } else if (modelOptions != null || config.modelOptionsLoading) {
+        if (modelOptions != null || config.modelOptionsLoading) {
             SectionTitle(stringResource(R.string.chat_config_model))
             OutlinedTextField(modelQuery, { modelQuery = it }, singleLine = true,
                 label = { Text(stringResource(R.string.chat_model_search)) }, modifier = Modifier.fillMaxWidth())

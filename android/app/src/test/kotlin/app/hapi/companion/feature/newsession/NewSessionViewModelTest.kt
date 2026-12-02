@@ -111,12 +111,6 @@ private class FakeGateway : NewSessionGateway {
         agyCalls.add(machineId to refresh)
         return agyHandler?.invoke(machineId, refresh) ?: agyResult
     }
-    var hermesResult = app.hapi.protocol.wire.HermesModelsResponse(success = true, availableModels = emptyList())
-    val hermesCalls = mutableListOf<Pair<String, String>>()
-    override suspend fun hermesModels(machineId: String, cwd: String, refresh: Boolean): app.hapi.protocol.wire.HermesModelsResponse {
-        hermesCalls.add(machineId to cwd)
-        return hermesResult
-    }
 
     override suspend fun grokModels(machineId: String, cwd: String): GrokModelsResponse {
         grokCalls.add(machineId to cwd)
@@ -205,18 +199,6 @@ class SpawnBodyTest {
         val defaults = encode(NewSessionLogic.buildSpawnRequest(NewSessionForm(directory = "/repo", agent = "agy", effort = "high"), false))
         assertNull(defaults["model"])
         assertNull(defaults["effort"])
-    }
-
-    @Test
-    fun `Hermes preserves provider-qualified model and native permission without yolo`() {
-        val body = encode(NewSessionLogic.buildSpawnRequest(NewSessionForm(
-            machineId = "m1", directory = "/repo", agent = "hermes",
-            model = "custom:office:qwen:32b", permissionMode = "acceptEdits", yolo = true,
-        ), codexFastTierVisible = false))
-        assertEquals("custom:office:qwen:32b", body["model"]!!.jsonPrimitive.content)
-        assertEquals("acceptEdits", body["permissionMode"]!!.jsonPrimitive.content)
-        assertNull(body["yolo"])
-        assertNull(body["effort"])
     }
 
     @Test
@@ -689,29 +671,6 @@ class NewSessionViewModelTest {
         assertEquals("/repo/base", vm.uiState.value.form.directory)
         assertEquals(SESSION_TYPE_SIMPLE, vm.uiState.value.form.sessionType)
         assertEquals("", vm.uiState.value.form.worktreeName)
-    }
-
-
-    @Test
-    fun `Hermes discovery follows workspace and clears on agent switch`() = runTest {
-        val gateway = FakeGateway().apply {
-            hermesResult = app.hapi.protocol.wire.HermesModelsResponse(success = true, availableModels = listOf(
-                app.hapi.protocol.wire.HermesModelSummary("custom:office:qwen:32b", "qwen:32b", providerLabel = "Office"),
-            ))
-        }
-        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs())
-        advanceUntilIdle()
-        vm.setAgent("hermes")
-        vm.setDirectory("/repo")
-        advanceUntilIdle()
-        assertEquals(listOf("m1" to "/repo"), gateway.hermesCalls)
-        assertEquals("Office", vm.uiState.value.hermesModels.single().providerLabel)
-        vm.refreshHermesModels()
-        advanceUntilIdle()
-        assertEquals(2, gateway.hermesCalls.size)
-        vm.setAgent("claude")
-        advanceUntilIdle()
-        assertTrue(vm.uiState.value.hermesModels.isEmpty())
     }
 
     /**

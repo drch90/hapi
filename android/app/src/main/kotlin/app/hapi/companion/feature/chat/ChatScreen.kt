@@ -480,7 +480,6 @@ internal fun ChatScreen(
             onSetModel = viewModel::setModel,
             onSetEffort = viewModel::setEffort,
             onLoadModelOptions = viewModel::loadModelOptions,
-            onRefreshHermesModels = viewModel::refreshHermesModelOptions,
             onRefreshModels = viewModel::refreshModelOptions,
             onCollaborationMode = viewModel::setCollaborationMode,
             onServiceTier = viewModel::setServiceTier,
