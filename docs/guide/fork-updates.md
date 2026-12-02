@@ -18,7 +18,7 @@ protocol entries, Android controls, tests and generated fixtures are gone.
 Historical records below still describe the earlier Hermes integration.
 All other local extensions remain. The four original uncommitted Antigravity
 PTY/transcript files retain their exact contents and remain outside the merge
-commit. This update was not pushed or deployed.
+commit. Merge `3a8e4daa` was pushed to the fork, and Android APK run 73 passed.
 
 ### Integrated changes
 
@@ -48,12 +48,26 @@ Checks used the pinned **Bun 1.4.4** and isolated test homes/servers.
 | Fixtures | 96 chat, 14 SSE and 15 pagination fixtures plus the mode catalog regenerated. The generator pruned the three Hermes chat fixtures; a second generation had no drift. |
 | Builds | CLI, Web, embedded assets, hub, website and documentation passed. |
 | Android static checks | Removed API signatures/callers, conflict resolutions and regression sources inspected. All four locales have 886 matching resource keys, valid XML, unique names and matching placeholders. All 104 non-Hermes files added locally since v0.36.7 remain. |
+| Android remote preflight and APK | [Actions run 73](https://github.com/drch90/hapi/actions/runs/46932566812) passed on `3a8e4daa`: app, unit-test and instrumentation-test sources compiled; protocol/data/app tests and lint passed before assembly. APK identity, version code 73 and fixed certificate verification passed before upload. |
 
 The unchanged bundled difftastic requires `GLIBC_2.32`, `GLIBC_2.33` and
 `GLIBC_2.34`; this host provides glibc 2.31. The full CLI suite is therefore
-not reported as green. Android/iOS compilation and native conformance remain
-unverified. No Android Gradle tasks, native tests, lint, SDK setup, emulators
-or remote CI ran for this local merge.
+not reported as green. No Android Gradle tasks, native compilation, unit tests,
+lint, SDK setup or emulators ran on this service host. Android verification
+ran in the retained remote workflow after the operator requested a push and
+APK build. Instrumentation sources compiled without running device tests;
+Android device behavior and iOS compilation remain unverified.
+
+### Android APK
+
+Run 73 produced the
+[signed APK artifact](https://github.com/drch90/hapi/actions/runs/46932566812/artifacts/15634835657)
+from merge `3a8e4daa`. It retains `run.hapi.companion` and the fixed signing
+certificate, with version code **73**, allowing an update over the previous
+APK with that signing identity. The workflow verified the certificate before
+Gradle and the APK identity, version and signature before upload. The archive
+also contains `signing.json`; downloading it requires a GitHub login. It is
+retained until December 9, 2026.
 
 ## 2026-11-24: upstream v0.36.7
 
