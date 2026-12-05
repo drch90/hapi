@@ -105,6 +105,7 @@ directory browsing and session creation.
 | Android incoming shares | Share files, photos, text or links to HAPI, choose a session and confirm sending from its composer. The picker can switch paired hubs and explicitly restore stopped sessions. |
 | Session controls | Both support pin, rename, stopping a turn and sending to resume an inactive session. Active sessions can be archived; inactive sessions can be reopened explicitly or deleted. |
 | Files and Git | Open **Session files** from the chat menu to browse/search files, inspect Git status and read diffs. |
+| Remote terminal | On iOS, open **Terminal** from an active session's … menu (`⌘⇧T` on iPad/Mac) for a native interactive shell in the session workspace and live Agent PTY view/control on active PTY sessions, with scrollback, quick keys and **Send to Chat** excerpts. |
 | Scratchlist | On iOS, tap the tray beside the composer attachment button to enter **Save draft** mode; Android uses the chat menu. Text and attachments sync within the session. |
 | Dictation | Record audio, transcribe through a configured hub provider, then edit the inserted text before sending. |
 | Usage and storage | Available only to the hub owner (`default` namespace). |
@@ -137,7 +138,8 @@ all, active or archived sessions, and an unread-only lens, alongside machine
 filtering and relevance-ranked text search. Both provide **Mark All as Read**. Android also retains date filtering, persisted
 machine/active-only choices and collapsible workspace groups with per-workspace
 creation and project pins. Turning off Active first keeps active rows in their
-workspaces. Rows in all three clients use the same presence badges
+workspaces. iOS includes session groups under their leader with **Dissolve group**;
+both native clients open `/sessions/<id>` links in chat. Rows in all three clients use the same presence badges
 and show a running [attached job](./session-jobs.md). Android and iOS README
 files describe their platform-specific filter presentation and session-row
 differences.
@@ -203,12 +205,13 @@ the request was pending. A network failure restores the row for another attempt.
 
 ### Features available through the web
 
-Use the web app for the remote terminal, Work Graph, realtime dictation and
-voice assistant, Markdown export, and the skills picker. These have no native
-UI. On iOS, the chat's … menu forks the current conversation, rewinds or forks
-at a user message with a native history point, and exports the session as
-JSON; Android has no fork, rewind or export UI. Session history actions also
-depend on the agent's capabilities.
+Use the web app for Work Graph, realtime dictation and voice assistant, and
+Markdown export. These have no native UI. iOS active sessions include a native
+remote terminal (interactive shell + live Agent PTY), and its composer offers a
+skills picker. Android offers `$` skills autocomplete but no remote terminal.
+Both apps can fork the current conversation or fork/rewind at supported message
+boundaries; availability depends on the agent's history capabilities. iOS also
+exports sessions as JSON; Android has no JSON export UI.
 Both apps display existing scheduled messages, and both composers have a
 clock to schedule text-only sends up to seven days ahead using relative
 presets or a specific time. Scheduled sends cannot include attachments or

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -24,6 +25,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -55,6 +58,7 @@ import app.hapi.companion.ui.theme.hapi
  * button; markdown gets a Source/Preview toggle over the shared [Markdown]
  * renderer; images decode to a bitmap). Top bar shows the file name with the
  * middle-ellipsized path; tapping/holding it opens copy/compose actions.
+ * The download action re-fetches bytes and saves them through the SAF picker.
  *
  * Chat citations may carry a line number; per-line highlighting inside the
  * single-`Text` [CodeBlock] isn't cheap, so the viewer shows a "Line N" hint
@@ -74,11 +78,27 @@ fun FileViewerScreen(
     }
 
     val state by viewModel.state.collectAsState()
+    val download by viewModel.download.collectAsState()
     val colors = MaterialTheme.hapi
     var pathActionsOpen by remember(viewModel) { mutableStateOf(false) }
 
+    val snackbarHostState = remember { SnackbarHostState() }
+    val downloadBusy = rememberFileDownloadBusy(
+        fetching = download.fetching,
+        ready = download.ready,
+        error = download.error,
+        recoveryChecked = download.recoveryChecked,
+        snackbarHostState = snackbarHostState,
+        onConsumeReady = viewModel::consumeReadyDownload,
+        onCancelPending = viewModel::cancelPendingDownload,
+        onClearError = viewModel::clearDownloadError,
+        onPickerResultReceived = viewModel::markPickerResultReceived,
+        onPickerLaunched = viewModel::markPickerLaunched,
+    )
+
     Scaffold(
         modifier = modifier.fillMaxSize(),
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 navigationIcon = {
@@ -103,6 +123,29 @@ fun FileViewerScreen(
                     }
                 },
                 actions = {
+                    // Web `file.tsx`: offered once the read carries content.
+                    if (viewModel.isDownloadable()) {
+                        if (download.fetching) {
+                            // Running = neutral spinner (ToolCallBlockView.ToolStatusIndicator baseline).
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .padding(horizontal = 16.dp)
+                                    .size(14.dp),
+                                strokeWidth = 1.5.dp,
+                                color = MaterialTheme.hapi.textSecondary,
+                            )
+                        } else {
+                            IconButton(
+                                onClick = viewModel::requestDownload,
+                                enabled = !downloadBusy,
+                            ) {
+                                Icon(
+                                    DownloadGlyph,
+                                    contentDescription = stringResource(R.string.files_download),
+                                )
+                            }
+                        }
+                    }
                     IconButton(onClick = viewModel::refresh) {
                         Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.files_refresh))
                     }

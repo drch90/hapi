@@ -107,7 +107,7 @@ android {
             value.toInt().also { require(it > 0) { "hapiVersionCode must be positive" } }
         }.orElse(gitCommitCount ?: 1).get()
         // Tracks the hapi CLI/hub release train.
-        versionName = providers.gradleProperty("hapiVersionName").orElse("0.37.0").get()
+        versionName = providers.gradleProperty("hapiVersionName").orElse("0.37.2").get()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

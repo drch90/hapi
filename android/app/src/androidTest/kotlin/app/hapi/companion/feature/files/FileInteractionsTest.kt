@@ -39,13 +39,15 @@ class FileInteractionsTest {
         compose.setContent {
             HapiTheme {
                 FilesScreen(model, onBack = {}, onOpenFile = { path, staged -> opened += path to staged },
-                    rootPath = "/work/project", onSendToComposer = { inserted += it })
+                    rootPath = "/work/project", onAddFileToComposer = { inserted += it })
             }
         }
     }
 
     private fun copyPath() = compose.onNodeWithText(label(R.string.files_viewer_copy_path)).performClick()
-    private fun insertPath() = compose.onNodeWithText(label(R.string.files_send_to_composer)).performClick()
+    private fun insertPath() = compose.onNode(
+        hasText(label(R.string.files_send_to_composer)) or hasText(label(R.string.files_menu_add_to_composer)),
+    ).performClick()
     private fun clipboardText() = context.getSystemService(ClipboardManager::class.java)
         .primaryClip?.getItemAt(0)?.text?.toString()
 

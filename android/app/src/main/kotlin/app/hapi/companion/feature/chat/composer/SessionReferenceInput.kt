@@ -73,10 +73,10 @@ internal class SessionEditText(context: Context) : AppCompatEditText(context) {
     var chipColor: Int = 0
     private var replacing = false
     private var lastExternalValue: String? = null
-    fun syncValue(value: String, caretPosition: Int = -1) {
-        if (value == lastExternalValue) return
+    fun syncValue(value: String, caretPosition: Int = -1, adoptCaret: Boolean = false) {
+        if (value == lastExternalValue && !adoptCaret) return
         lastExternalValue = value
-        setSerialized(value, caretPosition)
+        setSerialized(value, caretPosition, adoptCaret)
     }
     init {
         gravity = Gravity.TOP or Gravity.START
@@ -143,8 +143,14 @@ internal class SessionEditText(context: Context) : AppCompatEditText(context) {
     fun serializedSelection(): Pair<Int, Int> =
         serialize(0, selectionStart.coerceAtLeast(0)).length to serialize(0, selectionEnd.coerceAtLeast(0)).length
 
-    fun setSerialized(value: String, caretPosition: Int = -1) {
-        if (serialize() == value) return
+    fun setSerialized(value: String, caretPosition: Int = -1, adoptCaret: Boolean = false) {
+        if (serialize() == value) {
+            if (adoptCaret && caretPosition >= 0) {
+                val target = editableOffset(caretPosition)
+                if (selectionStart != target || selectionEnd != target) setSelection(target)
+            }
+            return
+        }
         replacing = true
         setText(parse(value))
         setSelection(if (caretPosition < 0) text.length else editableOffset(caretPosition))
@@ -192,7 +198,7 @@ internal class SessionEditText(context: Context) : AppCompatEditText(context) {
 @Composable
 internal fun SessionReferenceInput(value: String, onChange: (String, Int, Int) -> Unit, sessionId: String,
     sessions: List<SessionSummary>, machineLabel: (String?) -> String, focusRequest: Long, modifier: Modifier = Modifier,
-    enabled: Boolean = true, caretPosition: Int = -1, showSessionSuggestions: Boolean = true,
+    enabled: Boolean = true, caretPosition: Int = -1, adoptCaret: Boolean = false, showSessionSuggestions: Boolean = true,
     onFocusChange: (Boolean) -> Unit = {}) {
     val focusRequester = remember { FocusRequester() }
     var editor by remember { mutableStateOf<SessionEditText?>(null) }
@@ -246,7 +252,7 @@ internal fun SessionReferenceInput(value: String, onChange: (String, Int, Int) -
                 // External mention insertion supplies a wire caret. Do not
                 // report the intermediate chip replacement as a user edit.
                 view.selectionChanged = null
-                view.syncValue(value, caretPosition)
+                view.syncValue(value, caretPosition, adoptCaret)
                 query = view.query()?.second
                 val reportChange = {
                     query = view.query()?.second

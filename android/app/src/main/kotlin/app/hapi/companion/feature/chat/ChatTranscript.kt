@@ -47,15 +47,20 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
+import app.hapi.companion.feature.chat.blocks.HistoryActionsRow
 import app.hapi.companion.ui.components.rememberTextShare
+import app.hapi.companion.feature.chat.share.ShareTurnSelection
 import app.hapi.data.store.ChatHistoryPagingState
 import app.hapi.protocol.chat.AggregatedAssistantMeta
+import app.hapi.protocol.chat.CliOutputBlock
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolGroupBlock
 import app.hapi.protocol.chat.UserTextBlock
 import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.buildMessageMetadataLabels
 import app.hapi.protocol.chat.messageMetadataForBlock
+import app.hapi.protocol.chat.threadKey
+import app.hapi.protocol.chat.visibleBlockRole
 import app.hapi.protocol.wire.SessionReadState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -89,6 +94,7 @@ internal fun ChatTranscript(
     readingState: TranscriptReadingState = rememberTranscriptReadingState(state.sessionId),
     messageAggregates: Map<String, AggregatedAssistantMeta> = emptyMap(),
     onShowMessageInfo: (VisibleChatBlock) -> Unit = {},
+    onShareTurn: (VisibleChatBlock) -> Unit = {},
 ) {
     var highlightedId by remember { mutableStateOf<String?>(null) }
     val rowState = rememberSaveableStateHolder()
@@ -371,13 +377,21 @@ internal fun ChatTranscript(
                             .padding(top = gap)
                             .testTag("chat-row-" + row.id)
                         app.hapi.companion.ui.theme.ReadingColumn(modifier = rowModifier) {
-                            Column(modifier = Modifier.fillMaxWidth()) {
+                            val historyRole = visibleBlockRole(row.block)
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = if (historyRole == "user") Alignment.End else Alignment.Start,
+                            ) {
                                 ChatBlockCard(block = row.block, basePath = state.basePath, processSteps = state.processSteps[row.id])
+                                val shareable = remember(row.block) {
+                                    ShareTurnSelection.canAnchorShareTurn(row.block)
+                                }
                                 responseFooters[row.id]?.let { footer ->
                                     ResponseActions(
                                         footer,
                                         onShowDetails = onShowMessageInfo,
                                         onShare = { turnShareText(currentState.blocks, row.id)?.let(shareText) },
+                                        onShareImage = if (shareable) ({ onShareTurn(row.block) }) else null,
                                     )
                                 }
                                 val metadata = remember(row.block, messageAggregates) {
@@ -389,6 +403,18 @@ internal fun ChatTranscript(
                                 if (labels.isNotEmpty() && responseFooters[row.id] == null) {
                                     MessageInfoEntry(onClick = { onShowMessageInfo(row.block) })
                                 }
+                                // Keep history actions on every top-level block,
+                                // including a turn that ends in a tool or image.
+                                HistoryActionsRow(
+                                    role = historyRole,
+                                    localId = when (val block = row.block) {
+                                        is UserTextBlock -> block.localId
+                                        is CliOutputBlock -> block.localId
+                                        else -> null
+                                    },
+                                    blockKey = row.block.threadKey,
+                                    modifier = if (historyRole == "user") Modifier.padding(end = 4.dp) else Modifier,
+                                )
                             }
                         }
                     }

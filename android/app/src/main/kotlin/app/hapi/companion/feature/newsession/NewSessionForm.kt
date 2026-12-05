@@ -20,9 +20,11 @@ data class NewSessionForm(
     val directory: String = "",
     /** Flavor id from [AgentFlavor.CREATABLE]. */
     val agent: String = "claude",
-    /** `'auto'` = no explicit model (claude presets / codex catalog ids). */
+    /** `'auto'` = no explicit model. Flavor-specific meaning: claude presets, codex/opencode/grok/copilot/kimi/pi catalog ids, agy catalog ids, cursor ACP wire ids (`auto` is still sent for cursor). */
     val model: String = "auto",
-    /** Claude/Antigravity launch effort; `'auto'` = omit. */
+    /** Cursor only: the dual picker's base row (web `cursorSelectedBase`); wire lives in [model]. */
+    val cursorSelectedBase: String = "auto",
+    /** Claude/Antigravity/Grok/Pi launch effort; `'auto'` = omit. */
     val effort: String = "auto",
     /** Codex reasoning effort; `'default'` = omit. */
     val modelReasoningEffort: String = "default",
@@ -144,7 +146,11 @@ object NewSessionLogic {
     /**
      * Exact spawn body (`POST /api/machines/:id/spawn`), field-for-field port
      * of the web `handleCreate` mapping:
-     * - `model`/`effort` only for flavors whose picker is available;
+     * - `model` for every flavor picker: claude presets, codex/opencode/grok/
+     *   copilot/kimi/pi/agy catalog ids (only when not `'auto'`); cursor always
+     *   sends — `'auto'` or the exact wire id;
+     * - `effort` for claude/agy/grok/pi when not `'auto'`; `modelReasoningEffort`
+     *   for codex/opencode when not `'default'`;
      * - `yolo` only for flavors still on the YOLO toggle (not
      *   `usesNativePermissionSelect`) — **including `false`**;
      * - `permissionMode` for every `usesNativePermissionSelect` flavor —
@@ -162,16 +168,23 @@ object NewSessionLogic {
      */
     fun buildSpawnRequest(form: NewSessionForm, codexFastTierVisible: Boolean): SpawnSessionRequest {
         val agent = form.agent
-        val resolvedModel = when {
-            agent in listOf("agy", "claude", "codex") && form.model != "auto" -> form.model.trim().takeIf { it.isNotEmpty() }
+        val resolvedModel = when (agent) {
+            // Cursor pins Auto explicitly instead of omitting `--model`.
+            "cursor" -> form.model.trim().ifEmpty { "auto" }
+            "claude", "codex", "opencode", "agy", "grok", "copilot", "kimi", "pi" ->
+                form.model.trim().takeIf { it.isNotEmpty() && it != "auto" }
             else -> null
         }
         return SpawnSessionRequest(
             directory = form.trimmedDirectory,
             agent = agent,
             model = resolvedModel,
-            effort = if ((agent == "claude" || agent == "agy" && resolvedModel != null) && form.effort != "auto") form.effort else null,
-            modelReasoningEffort = if (agent == "codex" && form.modelReasoningEffort != "default") {
+            effort = if ((agent == "claude" || agent == "grok" || agent == "pi" || agent == "agy" && resolvedModel != null) && form.effort != "auto") {
+                form.effort
+            } else {
+                null
+            },
+            modelReasoningEffort = if ((agent == "codex" || agent == "opencode") && form.modelReasoningEffort != "default") {
                 form.modelReasoningEffort
             } else {
                 null

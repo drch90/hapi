@@ -56,7 +56,7 @@ describe('native Antigravity quota cache', () => {
         record([{ ...quotas()[0]!, remainingFraction: 0.5 }], now)
         const second = await getAgentQuotasResponse({ env })
         expect(second.accounts.find(account => account.agent === 'agy')?.buckets[0]?.usedPercent).toBe(50)
-        expect(spawn.mock.calls.every(([, args]) => (args as string[])[1] === '/credits')).toBe(true)
+        expect(spawn.mock.calls.every(([, args]) => (args as string[])[0] === 'models' || (args as string[])[1] === '/credits')).toBe(true)
         const files = readdirSync(join(env.HAPI_HOME, 'agent-quotas-live'))
         expect(files).toHaveLength(1)
         expect(readFileSync(join(env.HAPI_HOME, 'agent-quotas-live', files[0]!), 'utf8')).not.toContain('fixture-account-a')
@@ -139,30 +139,47 @@ describe('bounded Antigravity quota probes', () => {
         vi.spyOn(childProcess, 'spawn').mockImplementation((_command, args) => {
             const stdout = new EventEmitter()
             const child = Object.assign(new EventEmitter(), { stdout, stderr: new EventEmitter() })
-            children.push({ child, stdout, command: (args as string[])[1]! })
+            children.push({ child, stdout, command: (args as string[])[0] === 'models' ? 'models' : (args as string[])[1]! })
             return child as childProcess.ChildProcess
         })
         const kill = vi.spyOn(processUtils, 'killProcessByChildProcess').mockResolvedValue(true)
-        return { env, children, kill }
+        const authenticate = async () => {
+            expect(children.map(child => child.command)).toEqual(['models'])
+            children[0]!.stdout.emit('data', 'gemini-3-pro\n')
+            children[0]!.child.emit('close', 0)
+            await vi.advanceTimersByTimeAsync(0)
+        }
+        return { env, children, kill, authenticate }
     }
 
     it('preserves G1 credits when the subscription quota comes from a native snapshot', async () => {
         const h = probeHarness(true)
         const pending = probeAgyQuota(h.env)
-        expect(h.children.map(child => child.command)).toEqual(['/credits'])
-        h.children[0]!.stdout.emit('data', JSON.stringify({ command: { name: 'credits', data: { remaining_credits: 1500 } } }))
-        h.children[0]!.child.emit('close', 0)
+        await h.authenticate()
+        expect(h.children.map(child => child.command)).toEqual(['models', '/credits'])
+        h.children[1]!.stdout.emit('data', JSON.stringify({ command: { name: 'credits', data: { remaining_credits: 1500 } } }))
+        h.children[1]!.child.emit('close', 0)
         expect(await pending).toMatchObject({ status: 'ok', creditsLabel: '1,500 G1 credits', buckets: [{ remainingPercent: 75 }, { remainingPercent: 25 }] })
+    })
+
+    it('retains a fresh native observation without starting print commands when sign-in is required', async () => {
+        const h = probeHarness(true)
+        const pending = probeAgyQuota(h.env)
+        h.children[0]!.stdout.emit('data', 'Error: not logged in\n')
+        h.children[0]!.child.emit('close', 2)
+        expect(await pending).toMatchObject({ status: 'ok', buckets: [{ remainingPercent: 75 }, { remainingPercent: 25 }] })
+        expect(h.children.map(child => child.command)).toEqual(['models'])
     })
 
     it('allows a successful cold start beyond five seconds and coalesces concurrent refreshes', async () => {
         const h = probeHarness()
         const first = getAgentQuotasResponse({ env: h.env, refresh: true })
         const second = getAgentQuotasResponse({ env: h.env, refresh: true })
-        expect(h.children).toHaveLength(2)
+        await h.authenticate()
+        expect(h.children).toHaveLength(3)
         await vi.advanceTimersByTimeAsync(7_330)
         expect(h.kill).not.toHaveBeenCalled()
-        for (const { child, stdout, command } of h.children) {
+        for (const { child, stdout, command } of h.children.filter(child => child.command !== 'models')) {
             if (command === '/usage') stdout.emit('data', JSON.stringify({ command: { name: 'usage', data: { groups: [
                 { name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.75 }] },
             ] } } }))
@@ -177,9 +194,10 @@ describe('bounded Antigravity quota probes', () => {
     it('kills only its own stalled probes within the hub RPC deadline', async () => {
         const h = probeHarness()
         const pending = probeAgyQuota(h.env)
+        await h.authenticate()
         await vi.advanceTimersByTimeAsync(15_000)
         expect(await pending).toMatchObject({ status: 'error', note: 'Antigravity /usage timed out' })
         expect(h.kill).toHaveBeenCalledTimes(2)
-        for (const { child } of h.children) expect(h.kill).toHaveBeenCalledWith(child, true)
+        for (const { child } of h.children.filter(child => child.command !== 'models')) expect(h.kill).toHaveBeenCalledWith(child, true)
     })
 })

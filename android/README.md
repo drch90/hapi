@@ -43,7 +43,9 @@ differences, pairing and features currently available through the web.
 - **Composer:** `@` finds other conversations with content and inserts atomic
   reference chips; drafts/copy/paste serialize full Markdown session links. Chat
   links open native conversations. Optimistic send, queue/steer, attachments,
-  slash suggestions and dictation remain available. The clock schedules text
+  slash suggestions and dictation remain available. Type `$` to search the
+  current session's skills and insert a skill without sending the draft. The
+  clock schedules text
   for 5/30/60/240 minutes later or a local date/time within seven days, using the
   hub's durable queue. Scheduled sends cannot include attachments or steering.
 - **Agent status:** above the composer, a Web-style colored dot and label follow
@@ -67,7 +69,9 @@ differences, pairing and features currently available through the web.
   an unknown result preserves the draft. See [pending-message actions](../docs/guide/native-apps.md#android-pending-messages).
 - **Conversation navigation:** the outline lists invoked/failed user messages
   from loaded history, supports loading older messages and highlights a selected
-  message without following the tail.
+  message without following the tail. Supported history boundaries also offer
+  Fork and Rewind, and completed question-and-answer turns can be shared as an
+  image alongside the existing multi-message image sharing.
 - **Workspace:** the home menu browses an online machine's configured workspace
   roots, with breadcrumbs, hidden folders and Create here. New in same directory
   preselects the machine and worktree base path (session path fallback).
@@ -76,7 +80,9 @@ differences, pairing and features currently available through the web.
   Adding returns to the owning chat, preserves its draft and focuses the
   composer. Browse/Search open the complete file; Markdown defaults to Preview
   with a Source toggle, including modified files and `.markdown`/`.mdown`/`.mkd`
-  extensions. Changes entries open their staged/unstaged diff.
+  extensions. Changes entries open their staged/unstaged diff. Files can be
+  downloaded through the system save picker; Browse and Search support sorting,
+  and file menus can also copy the absolute workspace path.
 - **Chat file links:** Explicit Markdown file citations open the native preview. Relative
   paths and absolute paths inside the session's working directory are supported,
   including percent-encoded spaces/Unicode and a path used as the link label.
@@ -683,6 +689,10 @@ IDs; unnamed and unknown machines are labeled. **Reset** clears the filters (not
 the order); machine and active-only selections persist per hub/namespace; search, archived-only,
 unread-only and dates stay within the current home state. Invalid machine selections clear automatically.
 The share picker reuses the list model with the base order.
+
+A session with an unresolved model error shows it in the list and as a banner
+in chat. **Dismiss** acknowledges it; on an active, idle Cursor session **Bridge
+& retry** resends the last message for an eligible error.
 
 Each row's agent icon carries the web presence badge (one mark per state):
 solid green pulsing while working, solid blue pulsing when only background

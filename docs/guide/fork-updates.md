@@ -4,6 +4,57 @@ This page records upstream synchronization and deployment of the local extension
 in this fork. Build from source to include them; see
 [deployment](./deployment.md#upgrading-a-source-build-with-pm2).
 
+## 2026-12-05: upstream v0.37.2
+
+Merged [upstream v0.37.2](https://github.com/tiann/hapi/releases/tag/v0.37.2)
+(`dc411fd8`) into `android-session-parity` from local tip `bb73f6cb`.
+The [52 upstream commits since v0.37.0](https://github.com/tiann/hapi/compare/v0.37.0...v0.37.2)
+include v0.37.1. The previous tip is retained at
+`backup/pre-upstream-v0.37.2-20261205`.
+
+All 104 files added locally relative to upstream v0.37.0 remain. The four
+original uncommitted Antigravity PTY/transcript files retain their exact
+contents and remain outside the merge commit. Hermes remains removed. This
+update records a local source merge; no push, APK build or service deployment
+was performed.
+
+### Integrated changes
+
+| Area | Result |
+| --- | --- |
+| Antigravity | Native PTY, Auto/Plan modes, steering, permissions, commands, usage recovery and credential-scoped quota snapshots remain. Headless quota commands now require the upstream safe sign-in check; an unavailable check still leaves a fresh native observation visible without starting interactive login. The local 15-second cold-start allowance fits inside the upstream shared 17-second response budget. ACP shutdown clears its own MCP URL. |
+| Delivery and history | Local Claude/native-echo confirmation, uncertain steering and OpenCode readiness gates remain. Codex includes inherited fork history on sync, avoids legacy-history duplication on shared resume, and supports opt-in bounded replay. Session-end title fallback runs for every end reason. |
+| Android creation and configuration | Upstream flavor model catalogs coexist with native Antigravity base-model/effort selection, permission modes, catalog warnings and workspace-prefilled creation. Cursor gains base/variant selection while retaining model search, machine SKU enrichment, native Auto availability and configuration gates. |
+| Android chat and files | Upstream fork/rewind, full-turn image sharing, skills autocomplete, Hub follow-up defaults, owner settings, downloads and sorting coexist with local references, scheduling, outline navigation, metadata, selection sharing, read state and scrolling. Skill completion preserves reference-chip caret positions. Inline images and offline math can render in the same paragraph. File actions return to the owning conversation and preserve its draft. |
+| Web and iOS | Web group presentation, code-wrap position, skill drafts, generated-media loading and reasoning-collapse fixes are included. iOS includes session groups, native terminal, search, dictation, selection, image viewing and scrolling improvements. Local Web math, usage, file/media actions and queue reconciliation remain. |
+| Distribution | Only the existing Android APK workflow remains, byte-for-byte unchanged, with the same fixed signing certificate and increasing version-code sequence. |
+
+### Verification
+
+Checks used the pinned **Bun 1.4.4**, isolated HAPI homes/databases and temporary
+local servers. No production hub or runner was restarted.
+
+| Check | Result |
+| --- | --- |
+| Frozen dependency install and typechecks | Passed. CLI, Web, hub and relay typechecks passed; CLI passed again after the quota integration fixes. |
+| CLI suite | 6,531 passed and 46 skipped in the full run. All 11 failures outside difftastic were resolved or rechecked: all 48 focused quota/scanner tests passed, including the added native-cache/auth regression. Four host-limited difftastic cases remain. |
+| Original uncommitted Antigravity changes | Temporarily overlaid onto the isolated merge for verification: all 153 native-driver/PTY tests passed, and the combined source passed the production build's CLI typecheck. The overlay was then removed from the merge checkout. |
+| Hub, Web, shared and relay suites | 2,442 / 5,257 / 642 / 118 passed. Hub skipped three optional real-agent cases; Web retained one expected failure. |
+| Runner integration and Claude wire contract | 25 runner tests passed, one skipped; all 49 wire-contract tests passed. The suites ran sequentially so the runner's temporary version-mismatch test could not affect protocol checks. |
+| Browser regressions | All 253 Chromium tests passed, including code-wrap position, skill completion, media, history, local math and session-list behavior. |
+| Fixtures | 96 chat, 14 SSE and 15 pagination fixtures plus the mode catalog regenerated without changes. |
+| Builds | CLI, Web, PWA service worker, embedded assets, hub and the documentation site passed in production mode. |
+| Android static checks | Inspected conflict resolutions, API callers, fake implementations and instrumentation sources. Static parsing found no new syntax errors; one unchanged Kotlin construct exceeds the parser's grammar. All four locales have 960 matching resource keys, valid XML, unique names and matching placeholders; resource references resolve and no duplicate method declarations were found. |
+
+The bundled difftastic is unchanged and requires `GLIBC_2.32`, `GLIBC_2.33`
+and `GLIBC_2.34`; this service host provides glibc 2.31. The full CLI suite
+is therefore not reported as green. No Android Gradle tasks, native
+compilation, unit tests, lint, SDK setup or emulators ran here. Android
+compilation, unit/lint checks and device behavior remain unverified for this
+merge and require the retained remote workflow or a designated build machine.
+iOS compilation and native tests also remain unverified; no Swift toolchain or
+Docker is installed on this host.
+
 ## 2026-12-03: upstream v0.37.0 and Hermes removal
 
 Merged [upstream v0.37.0](https://github.com/tiann/hapi/releases/tag/v0.37.0)

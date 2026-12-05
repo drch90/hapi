@@ -70,4 +70,24 @@ class SessionReferenceInputTest {
             assertNull(editor.query())
         }
     }
+
+    @Test fun skillCompletionMovesCaretAcrossReferenceChipsWithoutReplacingTheDraft() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val editor = SessionEditText(instrumentation.targetContext)
+            val prefix = SessionReferences.markdown("Context", "session-id") + " "
+            val completed = prefix + "\$review "
+            val wire = completed + "keep this suffix"
+            editor.syncValue(wire)
+            editor.setSelection(editor.text.length)
+            var textChanges = 0
+            editor.changed = { textChanges++ }
+
+            editor.syncValue(wire, completed.length, adoptCaret = true)
+
+            assertEquals(wire, editor.serialize())
+            assertEquals(completed.length to completed.length, editor.serializedSelection())
+            assertEquals(0, textChanges)
+        }
+    }
 }

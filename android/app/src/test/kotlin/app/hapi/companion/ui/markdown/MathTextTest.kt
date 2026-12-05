@@ -1,5 +1,6 @@
 package app.hapi.companion.ui.markdown
 
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.LinkInteractionListener
@@ -32,6 +33,27 @@ class MathTextTest {
         assertEquals(listOf(false, true, false), runs.map { it.math })
         assertTrue(runs[1].css.contains("font-weight:600"))
         assertFalse(runs[1].css.contains("monospace"))
+    }
+
+    @Test
+    fun imagesBesideMathKeepTheirPlaceholdersAndSurroundingAnnotations() {
+        val text = buildAnnotatedString {
+            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                withAnnotation(INLINE_MATH_TAG, "x^2") { append("x^2") }
+            }
+            append(" before ")
+            appendInlineContent("hapi-md-img:0", "chart")
+            append(" after ")
+            withAnnotation(INLINE_MATH_TAG, "y^2") { append("y^2") }
+        }
+        val parts = mathAndImageSegments(text)
+        assertEquals(3, parts.size)
+        assertEquals(text.text, parts.joinToString("") { it.text })
+        assertEquals("x^2", mathTextRuns(parts.first(), Color.LightGray, 1f).single { it.math }.text)
+        assertTrue(parts.first().spanStyles.any { it.item.fontWeight == FontWeight.SemiBold })
+        assertEquals("hapi-md-img:0", parts[1].getStringAnnotations(0, parts[1].length).single().item)
+        assertFalse(parts[1].hasStringAnnotations(INLINE_MATH_TAG, 0, parts[1].length))
+        assertEquals("y^2", mathTextRuns(parts.last(), Color.LightGray, 1f).single { it.math }.text)
     }
 
     @Test
