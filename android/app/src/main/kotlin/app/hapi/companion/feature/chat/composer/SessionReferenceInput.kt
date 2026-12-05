@@ -30,7 +30,9 @@ import androidx.compose.ui.semantics.requestFocus
 import androidx.compose.ui.semantics.editableText
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setText
+import androidx.compose.ui.semantics.textSelectionRange
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.hapi.companion.R
@@ -204,6 +206,7 @@ internal fun SessionReferenceInput(value: String, onChange: (String, Int, Int) -
     var editor by remember { mutableStateOf<SessionEditText?>(null) }
     var isFocused by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf<String?>(null) }
+    var selectionRange by remember { mutableStateOf(TextRange.Zero) }
     val latestChange by rememberUpdatedState(onChange)
     val latestFocusChange by rememberUpdatedState(onFocusChange)
     val colors = MaterialTheme.colorScheme
@@ -227,6 +230,7 @@ internal fun SessionReferenceInput(value: String, onChange: (String, Int, Int) -
                 if (!enabled) disabled()
                 requestFocus { if (enabled) { focusRequester.requestFocus(); true } else false }
                 editableText = AnnotatedString(value)
+                textSelectionRange = selectionRange
                 insertTextAtCursor { input ->
                     if (enabled) {
                         editor?.let { view ->
@@ -254,10 +258,13 @@ internal fun SessionReferenceInput(value: String, onChange: (String, Int, Int) -
                 view.selectionChanged = null
                 view.syncValue(value, caretPosition, adoptCaret)
                 query = view.query()?.second
+                val (syncedStart, syncedEnd) = view.serializedSelection()
+                selectionRange = TextRange(syncedStart, syncedEnd)
                 val reportChange = {
                     query = view.query()?.second
+                    val (start, end) = view.serializedSelection()
+                    selectionRange = TextRange(start, end)
                     if (enabled) {
-                        val (start, end) = view.serializedSelection()
                         latestChange(view.serialize(), start, end)
                     }
                 }

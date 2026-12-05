@@ -747,6 +747,11 @@ class NewSessionViewModel(
         val current = form.value
         val machineId = current.machineId ?: return
         if (current.trimmedDirectory.isEmpty() || spawnInFlight) return
+        // A click can arrive before the disabled UI recomposes. Keep a
+        // restored native selection behind the current machine's catalog.
+        if (current.agent == "agy" && current.model != "auto" &&
+            (agyKey != machineId || flavorCatalogs.value.agy is Load.Loading)
+        ) return
         if (worktreeNameBlocks(current)) return
         when (val availability = agentAvailability.value) {
             AgentAvailabilityUi.Loading -> return

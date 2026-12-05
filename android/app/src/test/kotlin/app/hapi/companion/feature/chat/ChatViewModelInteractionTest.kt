@@ -928,7 +928,7 @@ class ChatViewModelInteractionTest {
     fun `ordinary send follows an advertised hub follow-up default and long-press overrides it`() = runTest {
         // Not advertised (older hub) stays "queue": covered by the happy-path test above.
         for ((steer, expected) in listOf(null to "default", true to "steer", false to "queue")) {
-            val harness = InteractionHarness(this, detail(thinking = true))
+            val harness = InteractionHarness(this, detail(thinking = true, agentState = AgentState(steeringActive = true)))
             harness.api.hubSettingsResult = app.hapi.protocol.wire.HubSettingsResponse(followUpDefault = "steer")
             harness.viewModel.start()
             harness.viewModel.followUpDefaultAdvertised.first { it }
