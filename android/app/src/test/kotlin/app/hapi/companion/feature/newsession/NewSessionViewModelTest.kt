@@ -1582,22 +1582,22 @@ class NewSessionViewModelTest {
         assertEquals("gemini-3.7-flash-high", vm.uiState.value.form.model)
         assertTrue(vm.uiState.value.canCreate)
 
-        // Retry from the wall, probe parked.
+        // Retry with the cached catalog and warning still visible, probe parked.
         var parked: Continuation<AgyModelsResponse>? = null
         gateway.agyHandler = { _, _ -> suspendCoroutine { parked = it } }
         vm.retryAgyModels()
         advanceUntilIdle()
         assertEquals(listOf("m1" to false, "m1" to true, "m1" to true), gateway.agyCalls)
 
-        // Web keeps the error view up during the refetch (`data` stays) and
-        // only swaps the Retry button for a disabled "Fetching models…".
+        // Keep the catalog and warning during refetch, and disable Retry
+        // while the next probe is fetching.
         val mid = vm.uiState.value
         val deviations = mutableListOf<String>()
         val agy = mid.agy
         if (agy !is AgyUi.Ready) {
             deviations += "retry replaced the cached catalog warning with ${agy::class.simpleName}"
         } else if (agy.warning != "Please run agy to sign in") {
-            deviations += "error text changed during retry (${agy.message})"
+            deviations += "warning text changed during retry (${agy.warning})"
         }
         if (agy !is AgyUi.Ready || !agy.fetching) {
             deviations += "fetching flag not raised during retry (state=${agy::class.simpleName})"
