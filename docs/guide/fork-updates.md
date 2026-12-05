@@ -14,9 +14,9 @@ include v0.37.1. The previous tip is retained at
 
 All 104 files added locally relative to upstream v0.37.0 remain. The four
 original uncommitted Antigravity PTY/transcript files retain their exact
-contents and remain outside the merge commit. Hermes remains removed. This
-update records a local source merge; no push, APK build or service deployment
-was performed.
+contents and remain outside the merge commit. Hermes remains removed.
+The merge and Android follow-up fixes were pushed; Android APK run 77 passed
+on `c8e63e36`, as recorded below.
 
 ### Integrated changes
 
@@ -45,15 +45,33 @@ local servers. No production hub or runner was restarted.
 | Fixtures | 96 chat, 14 SSE and 15 pagination fixtures plus the mode catalog regenerated without changes. |
 | Builds | CLI, Web, PWA service worker, embedded assets, hub and the documentation site passed in production mode. |
 | Android static checks | Inspected conflict resolutions, API callers, fake implementations and instrumentation sources. Static parsing found no new syntax errors; one unchanged Kotlin construct exceeds the parser's grammar. All four locales have 960 matching resource keys, valid XML, unique names and matching placeholders; resource references resolve and no duplicate method declarations were found. |
+| Android remote preflight and APK | [Actions run 77](https://github.com/drch90/hapi/actions/runs/47531134282) passed on `c8e63e36`: app, unit-test and instrumentation-test sources compiled; protocol/data/app tests and lint passed before assembly. APK identity, version code 77 and fixed certificate verification passed before upload. |
 
 The bundled difftastic is unchanged and requires `GLIBC_2.32`, `GLIBC_2.33`
 and `GLIBC_2.34`; this service host provides glibc 2.31. The full CLI suite
 is therefore not reported as green. No Android Gradle tasks, native
-compilation, unit tests, lint, SDK setup or emulators ran here. Android
-compilation, unit/lint checks and device behavior remain unverified for this
-merge and require the retained remote workflow or a designated build machine.
-iOS compilation and native tests also remain unverified; no Swift toolchain or
-Docker is installed on this host.
+compilation, unit tests, lint, SDK setup or emulators ran on this service host.
+Android verification ran in the retained remote workflow. Instrumentation
+sources compiled without device execution; device behavior and iOS native
+compilation/tests remain unverified.
+
+### Android APK
+
+Run 77 produced the
+[signed APK artifact](https://github.com/drch90/hapi/actions/runs/47531134282/artifacts/15938150590)
+from `c8e63e36`. It retains `run.hapi.companion` and the fixed signing
+certificate, with version code **77**, allowing an update over earlier APKs
+with that signing identity. The archive contains `app-debug.apk` and
+`signing.json`; downloading it requires a GitHub login. It is retained until
+December 12, 2026.
+
+Remote preflight exposed the integration issues that static inspection could
+not validate: a missing media import, nullable model-search IDs, an outdated
+test diagnostic field, missing native-editor selection semantics, an
+Antigravity create action bypassing pending catalog validation, and a steering
+test missing the local readiness flag. These were fixed in `6964ad19`,
+`9de76674` and `c8e63e36`. All compilation, unit and lint coverage remained in
+place; failed runs 74–76 never assembled or uploaded an APK.
 
 ## 2026-12-03: upstream v0.37.0 and Hermes removal
 
