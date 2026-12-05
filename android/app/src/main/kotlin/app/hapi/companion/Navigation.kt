@@ -37,6 +37,7 @@ import app.hapi.companion.di.HubGraph
 import app.hapi.companion.di.LocalAppGraph
 import app.hapi.companion.di.viewModelFactory
 import app.hapi.companion.feature.chat.ChatMedia
+import app.hapi.companion.feature.chat.blocks.fetchGeneratedMediaFile
 import app.hapi.companion.feature.chat.ChatHost
 import app.hapi.companion.feature.chat.ChatViewModel
 import app.hapi.companion.feature.chat.attachments.AttachmentPreparer

@@ -244,7 +244,7 @@ private fun CursorModelRows(
     }
     groups.filter { group ->
         group.base.contains(query, ignoreCase = true) || group.variants.any {
-            it.value.contains(query, ignoreCase = true) || it.label.contains(query, ignoreCase = true)
+            it.value.orEmpty().contains(query, ignoreCase = true) || it.label.contains(query, ignoreCase = true)
         }
     }.forEach { group ->
         val single = group.variants.singleOrNull()
