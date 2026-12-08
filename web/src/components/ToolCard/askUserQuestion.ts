@@ -26,14 +26,28 @@ export type AskUserQuestionQuestionInfo = {
 export function isAskUserQuestionToolName(toolName: string): boolean {
     return toolName === 'AskUserQuestion'
         || toolName === 'ask_user_question'
+        || toolName === 'ask_question'
         || toolName === 'CursorAskQuestion'
 }
 
-export function parseAskUserQuestionInput(input: unknown): { questions: AskUserQuestionQuestion[] } {
-    if (!isObject(input)) return { questions: [] }
-
+function readRawQuestionsArray(input: unknown): unknown[] | null {
+    if (!isObject(input)) return null
     const rawQuestions = input.questions
-    if (!Array.isArray(rawQuestions)) return { questions: [] }
+    if (Array.isArray(rawQuestions)) return rawQuestions
+    if (typeof rawQuestions === 'string') {
+        try {
+            const parsed: unknown = JSON.parse(rawQuestions)
+            return Array.isArray(parsed) ? parsed : null
+        } catch {
+            return null
+        }
+    }
+    return null
+}
+
+export function parseAskUserQuestionInput(input: unknown): { questions: AskUserQuestionQuestion[] } {
+    const rawQuestions = readRawQuestionsArray(input)
+    if (!rawQuestions) return { questions: [] }
 
     const questions: AskUserQuestionQuestion[] = []
     for (const raw of rawQuestions) {
@@ -41,13 +55,22 @@ export function parseAskUserQuestionInput(input: unknown): { questions: AskUserQ
 
         const question = typeof raw.question === 'string' ? raw.question.trim() : ''
         const header = typeof raw.header === 'string' ? raw.header.trim() : ''
-        const multiSelect = typeof raw.multiSelect === 'boolean' ? raw.multiSelect : false
+        const multiSelect = raw.multiSelect === true || raw.is_multi_select === true
 
         const rawOptions = Array.isArray(raw.options) ? raw.options : []
         const options: AskUserQuestionOption[] = []
         for (const opt of rawOptions) {
+            if (typeof opt === 'string') {
+                const label = opt.trim()
+                if (label) options.push({ label, description: null })
+                continue
+            }
             if (!isObject(opt)) continue
-            const label = typeof opt.label === 'string' ? opt.label.trim() : ''
+            const label = typeof opt.label === 'string'
+                ? opt.label.trim()
+                : typeof opt.text === 'string'
+                    ? opt.text.trim()
+                    : ''
             if (!label) continue
             const description = typeof opt.description === 'string' ? opt.description.trim() : null
             options.push({ label, description })
@@ -68,9 +91,8 @@ export function parseAskUserQuestionInput(input: unknown): { questions: AskUserQ
 }
 
 export function extractAskUserQuestionQuestionsInfo(input: unknown): AskUserQuestionQuestionInfo[] | null {
-    if (!isObject(input)) return null
-    const raw = input.questions
-    if (!Array.isArray(raw)) return null
+    const raw = readRawQuestionsArray(input)
+    if (!raw) return null
 
     const questions: AskUserQuestionQuestionInfo[] = []
     for (const q of raw) {

@@ -1973,3 +1973,56 @@ describe('Codex cache metadata through the chat pipeline', () => {
         }
     })
 })
+
+describe('AskUserQuestion decoded form fallback', () => {
+    it('preserves pending request questions when the tool-call input has an empty questions array', () => {
+        const decodedQuestions = [
+            {
+                question: 'Save location?',
+                header: null,
+                options: [{ label: 'Auto', description: null }, { label: 'Prompt', description: null }],
+                multiSelect: false,
+                allowFreeText: true
+            },
+            {
+                question: 'Remember choices?',
+                header: null,
+                options: [{ label: 'Yes', description: null }, { label: 'No', description: null }],
+                multiSelect: false,
+                allowFreeText: true
+            }
+        ]
+        const toolCallMsg: TracedMessage = {
+            id: 'msg-q-call',
+            localId: null,
+            createdAt: 1_700_000_000_000,
+            role: 'agent',
+            content: [{
+                type: 'tool-call',
+                id: 'call-q-1',
+                name: 'AskUserQuestion',
+                input: { questions: [] },
+                description: null,
+                uuid: 'u-q-1',
+                parentUUID: null
+            }],
+            isSidechain: false
+        } as TracedMessage
+
+        const ctx = {
+            ...makeContext(),
+            permissionsById: new Map([
+                ['call-q-1', {
+                    toolName: 'AskUserQuestion',
+                    input: { questions: decodedQuestions },
+                    permission: { id: 'req-q-1', status: 'pending' as const, createdAt: 1_700_000_000_000 }
+                }]
+            ])
+        }
+
+        const { blocks } = reduceTimeline([toolCallMsg], ctx)
+        const toolBlock = blocks.find((b) => b.kind === 'tool-call') as any
+        expect(toolBlock).toBeDefined()
+        expect(toolBlock.tool.input).toEqual({ questions: decodedQuestions })
+    })
+})

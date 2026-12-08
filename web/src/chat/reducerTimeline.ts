@@ -53,15 +53,18 @@ function applyAgentRunTiming(block: ToolCallBlock, timing: AgentRunTiming): void
 }
 
 /**
- * A question tool call's own input can predate what limits its answers (agy
- * learns whether free text is allowed only when the form arrives), so take
- * `allowFreeText` from the pending request's input for questions that carry
- * none. Anything else is left as is.
+ * A question tool call's own input can predate or omit the native form
+ * (agy learns whether free text is allowed — or the decoded native choices —
+ * only when the form arrives), so fill missing/empty `questions` from the
+ * pending request's input and backfill `allowFreeText` where omitted.
  */
 function withRequestFreeTextFlags(input: unknown, requestInput: unknown): unknown {
-    if (!isObject(input) || !isObject(requestInput)) return input
+    if (!isObject(requestInput)) return input
     const requestQuestions = requestInput.questions
-    if (!Array.isArray(input.questions) || !Array.isArray(requestQuestions)) return input
+    if (!Array.isArray(requestQuestions) || requestQuestions.length === 0) return input
+    if (!isObject(input) || !Array.isArray(input.questions) || input.questions.length === 0) {
+        return isObject(input) ? { ...input, questions: requestQuestions } : requestInput
+    }
     let changed = false
     const questions = input.questions.map((question, index) => {
         const requested: unknown = requestQuestions[index]

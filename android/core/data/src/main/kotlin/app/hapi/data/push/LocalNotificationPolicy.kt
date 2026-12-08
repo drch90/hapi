@@ -51,7 +51,7 @@ object LocalNotificationPolicy {
 
     fun pending(id: String, request: AgentStateRequest): LocalPendingRequest {
         val tool = request.tool.removePrefix("functions.")
-        val input = tool in setOf("request_user_input", "AskUserQuestion", "ask_user_question", "CursorAskQuestion")
+        val input = tool in setOf("request_user_input", "AskUserQuestion", "ask_user_question", "ask_question", "CursorAskQuestion")
         val args = request.arguments as? JsonObject
         val question = ((args?.get("questions") as? JsonArray)?.firstOrNull() as? JsonObject)?.string("question")
         return LocalPendingRequest(id, input, if (input) question?.let(::preview) else preview(request.tool))

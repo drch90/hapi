@@ -78,13 +78,33 @@ export function mapAgyToolCall(message: ToolCall): ToolCall {
             name = 'Read';
             input = compact({ file_path: args.Path });
             break;
-        case 'edit_file':
+        case 'edit_file': {
+            if (Array.isArray(args.Edits)) {
+                const edits = args.Edits
+                    .map(asRecord)
+                    .filter((edit): edit is Record<string, unknown> => edit !== null && typeof edit.Target === 'string' && typeof edit.Replacement === 'string')
+                    .map(edit => ({ old_string: edit.Target as string, new_string: edit.Replacement as string }));
+                if (edits.length > 1) {
+                    name = 'MultiEdit';
+                    input = compact({ file_path: args.Path, edits });
+                    break;
+                }
+                if (edits.length === 1) {
+                    name = 'Edit';
+                    input = compactKeepingEmpty(
+                        { file_path: args.Path, old_string: edits[0]!.old_string, new_string: edits[0]!.new_string },
+                        ['old_string', 'new_string']
+                    );
+                    break;
+                }
+            }
             name = 'Edit';
             input = compactKeepingEmpty(
                 { file_path: args.Path, old_string: args.Target, new_string: args.Replacement },
                 ['old_string', 'new_string']
             );
             break;
+        }
         case 'write_file': {
             const plan = artifactPlan(args);
             if (plan !== null) {

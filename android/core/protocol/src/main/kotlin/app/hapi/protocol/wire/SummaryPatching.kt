@@ -40,6 +40,7 @@ object SummaryPatching {
     private val INPUT_REQUEST_TOOLS = setOf(
         "AskUserQuestion",
         "ask_user_question",
+        "ask_question",
         "ExitPlanMode",
         "exit_plan_mode",
         "request_user_input",

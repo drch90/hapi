@@ -53,6 +53,12 @@ class Proto {
         const bytes = this.bytes(field);
         return bytes ? new TextDecoder('utf-8', { fatal: true }).decode(bytes) : '';
     }
+    texts(field: number): string[] {
+        const decoder = new TextDecoder('utf-8', { fatal: true });
+        return (this.fields.get(field) ?? [])
+            .filter((entry): entry is { wire: number; value: Uint8Array } => entry.wire === 2 && entry.value instanceof Uint8Array)
+            .map(entry => decoder.decode(entry.value));
+    }
     number(field: number): number | undefined {
         const value = this.fields.get(field)?.find(value => value.wire === 0)?.value;
         if (typeof value !== 'bigint' || value > BigInt(Number.MAX_SAFE_INTEGER)) return;
@@ -60,13 +66,30 @@ class Proto {
     }
 }
 
+export type AgyNativeQuestion = {
+    question: string;
+    options: Array<{ id: string; text: string }>;
+    multiSelect: boolean;
+    allowFreeText?: boolean;
+};
+
 export type AgyNativePermission = {
-    kind: 'permission' | 'unsupported';
+    kind: 'permission' | 'question' | 'unsupported';
     variant: number;
     action: string;
     target: string;
     description: string;
     reason: string;
+    questions?: AgyNativeQuestion[];
+};
+
+export type AgyNativeQuestionDecision = {
+    cancelled: boolean;
+    responses: Array<{
+        selectedOptionIds: string[];
+        writeInResponse: string;
+        skipped: boolean;
+    }>;
 };
 
 export type AgyNativeUsage = {
@@ -110,8 +133,10 @@ export type AgyNativeStep = {
     model: string;
     usage?: AgyNativeUsage;
     tool?: { id: string; name: string; input: unknown; summary: string; output: string };
+    questions?: AgyNativeQuestion[];
     permission?: AgyNativePermission;
     decision?: { approved: boolean; target: string };
+    questionDecision?: AgyNativeQuestionDecision;
     error: string;
 };
 
@@ -123,6 +148,33 @@ export type AgyNativeRow = {
     step_payload: Uint8Array;
 };
 
+function decodeStepError(step: Proto, type: number): string {
+    if (type === 17) {
+        // CortexStepErrorMessage.error contains CortexErrorDetails.
+        const details = step.message(24).message(3);
+        const summary = details.text(1);
+        const cause = details.text(2);
+        if (summary && cause && summary !== cause) return `${summary}\n${cause}`;
+        const message = summary || cause || details.text(3) || details.text(9);
+        if (message) return message;
+    }
+    const error = step.message(31);
+    return error.text(1) || error.text(2) || error.text(3) || error.text(9);
+}
+
+function decodeAskQuestionEntries(entries: Proto[]): AgyNativeQuestion[] {
+    const questions: AgyNativeQuestion[] = [];
+    for (const entry of entries) {
+        const question = entry.text(1);
+        const options = entry.messages(2)
+            .map((option, index) => ({ id: option.text(1) || String(index + 1), text: option.text(2) }))
+            .filter(option => option.text.length > 0);
+        if (!question && options.length === 0) continue;
+        questions.push({ question, options, multiSelect: entry.number(3) === 1 });
+    }
+    return questions;
+}
+
 export function decodeAgyStep(row: AgyNativeRow): AgyNativeStep {
     if (row.step_format !== 0) throw new Error(`Unsupported Antigravity step format: ${row.step_format}`);
     const step = new Proto(row.step_payload);
@@ -132,20 +184,56 @@ export function decodeAgyStep(row: AgyNativeRow): AgyNativeStep {
     const user = step.message(19);
     const planner = step.message(20);
     const tool = metadata.bytes(29) ? metadata.message(29) : metadata.message(4);
-    const error = step.message(31);
     const created = metadata.message(1);
     const model = metadata.message(24);
     const requested = step.message(56);
     const variant = requested.fields.keys().next().value as number | undefined;
     const spec = requested.message(21);
     const resource = spec.message(1);
-    const decision = step.messages(147).map(value => value.message(2)).find(value => value.bytes(21))?.message(21);
+    const requestedQuestions = variant === 22
+        ? decodeAskQuestionEntries(requested.message(22).messages(1))
+        : [];
+    const stepQuestions = requestedQuestions.length > 0
+        ? requestedQuestions
+        : decodeAskQuestionEntries(step.message(154).messages(1));
+    const completedResponses = step.messages(147).map(value => value.message(2));
+    const decision = completedResponses.find(value => value.bytes(21))?.message(21);
+    const questionInteraction = completedResponses.find(value => value.bytes(22))?.message(22);
     let input: unknown = tool.text(3);
     if (typeof input === 'string' && input) {
         try { input = JSON.parse(input); } catch { /* Preserve the native argument string for inspection. */ }
     }
     const terminal = [3, 4, 5, 6, 7, 12].includes(status);
-    const errorText = error.text(1) || error.text(2) || error.text(3) || error.text(9);
+    const errorText = decodeStepError(step, type);
+    const permission: AgyNativePermission | undefined = status === 9 && variant !== undefined
+        ? variant === 21
+            ? {
+                kind: 'permission',
+                variant, action: resource.text(1), target: resource.text(2),
+                description: spec.text(5), reason: spec.text(4),
+            }
+            : variant === 22 && stepQuestions.length > 0
+                ? {
+                    kind: 'question',
+                    variant, action: 'ask_question', target: stepQuestions[0]!.question,
+                    description: '', reason: '', questions: stepQuestions,
+                }
+                : {
+                    kind: 'unsupported',
+                    variant, action: resource.text(1), target: resource.text(2),
+                    description: spec.text(5), reason: spec.text(4),
+                }
+        : undefined;
+    const questionDecision: AgyNativeQuestionDecision | undefined = questionInteraction
+        ? {
+            cancelled: questionInteraction.number(2) === 1,
+            responses: questionInteraction.messages(1).map(entry => ({
+                selectedOptionIds: entry.texts(4),
+                writeInResponse: entry.text(5),
+                skipped: entry.number(6) === 1,
+            })),
+        }
+        : undefined;
     return {
         index: row.idx, type, status, terminal,
         failed: [4, 5, 6, 7, 12].includes(status), invalidated: status === 4 || status === 5,
@@ -162,12 +250,10 @@ export function decodeAgyStep(row: AgyNativeRow): AgyNativeStep {
             summary: metadata.text(30),
             output: step.message(140).message(2).text(1) || errorText,
         } } : {}),
-        ...(status === 9 && variant !== undefined ? { permission: {
-            kind: variant === 21 ? 'permission' as const : 'unsupported' as const,
-            variant, action: resource.text(1), target: resource.text(2),
-            description: spec.text(5), reason: spec.text(4),
-        } } : {}),
+        ...(stepQuestions.length > 0 ? { questions: stepQuestions } : {}),
+        ...(permission ? { permission } : {}),
         ...(decision ? { decision: { approved: decision.number(1) === 1, target: decision.text(6) } } : {}),
+        ...(questionDecision ? { questionDecision } : {}),
         error: errorText,
     };
 }
@@ -187,9 +273,20 @@ export function matchesAgyReceipt(step: AgyNativeStep, text: string, mode: strin
         && normalizeReceiptText(received.slice('/plan '.length)) === expected);
 }
 
+type AgyExecutionFailure = { executionId: string; lastStepIndex: number };
+
+export function decodeAgyExecutionFailure(data: Uint8Array): AgyExecutionFailure | null {
+    const metadata = new Proto(data);
+    if (metadata.number(1) !== 1) return null; // EXECUTOR_TERMINATION_REASON_ERROR
+    const executionId = metadata.text(9);
+    // last_step_idx is a proto3 int32. Zero is omitted for the first step.
+    return executionId ? { executionId, lastStepIndex: metadata.number(3) ?? 0 } : null;
+}
+
 export interface AgyTranscriptSource {
     maxIndex(): Promise<number>;
     read(fromIndex: number): Promise<AgyNativeStep[]>;
+    latestExecutionFailure?(): Promise<AgyExecutionFailure | null>;
     title?(): Promise<string | null>;
     close(): void;
 }
@@ -219,6 +316,21 @@ export class AgyTranscriptCursor {
             if (page.length < 512) break;
             from = page[page.length - 1]!.index + 1;
         }
+    }
+
+    async endedWithError(receipts: ReadonlySet<number>): Promise<boolean> {
+        if (!receipts.size || !this.source.latestExecutionFailure) return false;
+        const receipt = this.steps.get(Math.max(...receipts));
+        if (!receipt?.executionId || receipt.invalidated) return false;
+        // The executor writes retries inside its execution. Its final diagnostic
+        // is a separate ERROR_MESSAGE immediately after last_step_idx, with no
+        // execution ID of its own. The step status is DONE for both kinds.
+        const diagnostics = [...this.steps.values()].filter(step => step.index > receipt.index
+            && step.type === 17 && step.terminal && !step.invalidated && !step.executionId);
+        if (!diagnostics.length) return false;
+        const failure = await this.source.latestExecutionFailure();
+        return failure?.executionId === receipt.executionId
+            && diagnostics.some(step => step.index === failure.lastStepIndex + 1);
     }
 
     get settled(): boolean {
@@ -258,6 +370,11 @@ export class AgyTranscript {
         await this.open();
         const rows = this.db!.query('SELECT idx, step_type, status, step_format, step_payload FROM steps WHERE idx >= ? ORDER BY idx LIMIT 512').all(fromIndex) as AgyNativeRow[];
         return rows.map(decodeAgyStep);
+    }
+    async latestExecutionFailure(): Promise<AgyExecutionFailure | null> {
+        await this.open();
+        const row = this.db!.query('SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1').get() as { data: Uint8Array | null } | null;
+        return row?.data instanceof Uint8Array ? decodeAgyExecutionFailure(row.data) : null;
     }
     async title(): Promise<string | null> {
         try {

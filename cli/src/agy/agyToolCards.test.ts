@@ -41,6 +41,13 @@ describe('mapAgyToolCall', () => {
         expect(mapAgyToolCall(call('edit_file', { Path: '/a/b.md', Target: 'two', Replacement: 'TWO' }))).toMatchObject({
             name: 'Edit', input: { file_path: '/a/b.md', old_string: 'two', new_string: 'TWO' }
         });
+        expect(mapAgyToolCall(call('edit_file', {
+            Path: '/a/b.md',
+            Edits: [{ Target: 'one', Replacement: 'ONE' }, { Target: 'two', Replacement: 'TWO' }]
+        }))).toMatchObject({
+            name: 'MultiEdit',
+            input: { file_path: '/a/b.md', edits: [{ old_string: 'one', new_string: 'ONE' }, { old_string: 'two', new_string: 'TWO' }] }
+        });
     });
 
     it('keeps an empty replacement so a deletion edit still has a diff', () => {

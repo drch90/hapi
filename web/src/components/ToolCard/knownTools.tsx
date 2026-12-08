@@ -190,8 +190,17 @@ function questionToolPresentation(readQuestions: (input: unknown) => Presentatio
 }
 
 function readAskUserQuestionQuestions(input: unknown): PresentationQuestion[] {
-    return isObject(input) && Array.isArray(input.questions)
-        ? input.questions.map((question) => readQuestionFields(question))
+    if (!isObject(input)) return []
+    let rawQuestions: unknown = input.questions
+    if (typeof rawQuestions === 'string') {
+        try {
+            rawQuestions = JSON.parse(rawQuestions)
+        } catch {
+            return []
+        }
+    }
+    return Array.isArray(rawQuestions)
+        ? rawQuestions.map((question) => readQuestionFields(question))
         : []
 }
 
@@ -659,6 +668,7 @@ export const knownTools: Record<string, {
     },
     AskUserQuestion: askUserQuestionPresentation,
     ask_user_question: askUserQuestionPresentation,
+    ask_question: askUserQuestionPresentation,
     CursorAskQuestion: cursorAskQuestionPresentation,
     request_user_input: {
         icon: () => <QuestionIcon className={DEFAULT_ICON_CLASS} />,

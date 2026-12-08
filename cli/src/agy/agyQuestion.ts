@@ -18,8 +18,8 @@ export type AgyQuestionForm = { toolCallId: string | null; questions: AgyQuestio
 type AskUserQuestionInput = {
     questions: Array<{
         question: string;
-        header: null;
-        options: Array<{ label: string; description: null }>;
+        header: string | null;
+        options: Array<{ label: string; description: string | null }>;
         multiSelect: boolean;
         /** Absent when unknown (the tool call's own input). */
         allowFreeText?: boolean;
@@ -86,11 +86,24 @@ export function questionCardInput(questions: AgyQuestion[]): AskUserQuestionInpu
     };
 }
 
+function optionLabelFromToolCall(option: unknown): { label: string; description: string | null } | null {
+    const direct = asString(option);
+    if (direct && direct.trim().length > 0) return { label: direct, description: null };
+    if (!isObject(option)) return null;
+    const label = asString(option.label) ?? asString(option.text);
+    if (!label || label.trim().length === 0) return null;
+    const description = asString(option.description);
+    return { label, description: description && description.trim().length > 0 ? description : null };
+}
+
 /**
  * The `ask_question` tool call's own input, shown as the same question card.
  * agy sends the questions as an array; its transcript stores a JSON string.
  */
-export function questionCardInputFromToolCall(input: unknown): AskUserQuestionInput | null {
+export function questionCardInputFromToolCall(
+    input: unknown,
+    opts?: { allowFreeText?: boolean }
+): AskUserQuestionInput | null {
     if (!isObject(input)) return null;
     let raw: unknown = input.questions;
     if (typeof raw === 'string') {
@@ -103,12 +116,16 @@ export function questionCardInputFromToolCall(input: unknown): AskUserQuestionIn
     if (!Array.isArray(raw)) return null;
     const questions = raw.filter(isObject).map((entry) => ({
         question: asString(entry.question) ?? '',
-        header: null,
+        header: asString(entry.header) ?? null,
         options: (Array.isArray(entry.options) ? entry.options : [])
-            .map((option) => asString(option))
-            .filter((label): label is string => Boolean(label))
-            .map((label) => ({ label, description: null })),
-        multiSelect: entry.is_multi_select === true
+            .map(optionLabelFromToolCall)
+            .filter((option): option is { label: string; description: string | null } => option !== null),
+        multiSelect: entry.is_multi_select === true || entry.multiSelect === true,
+        ...(typeof entry.allowFreeText === 'boolean'
+            ? { allowFreeText: entry.allowFreeText }
+            : opts?.allowFreeText !== undefined
+                ? { allowFreeText: opts.allowFreeText }
+                : {})
     }));
     return questions.length > 0 ? { questions } : null;
 }

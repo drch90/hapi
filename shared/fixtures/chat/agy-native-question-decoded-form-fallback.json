@@ -1,0 +1,187 @@
+{
+    "description": "Native Antigravity question card falls back to the pending request decoded choices when the tool-call input has an empty questions array.",
+    "expected": {
+        "blocks": [
+            {
+                "createdAt": 1755000000000,
+                "id": "agy-q-empty",
+                "kind": "tool-call",
+                "localId": null,
+                "tool": {
+                    "id": "agy-q-empty",
+                    "input": {
+                        "questions": [
+                            {
+                                "allowFreeText": true,
+                                "header": null,
+                                "multiSelect": false,
+                                "options": [
+                                    {
+                                        "description": null,
+                                        "label": "Auto"
+                                    },
+                                    {
+                                        "description": null,
+                                        "label": "Prompt"
+                                    }
+                                ],
+                                "question": "Save location?"
+                            },
+                            {
+                                "allowFreeText": true,
+                                "header": null,
+                                "multiSelect": false,
+                                "options": [
+                                    {
+                                        "description": null,
+                                        "label": "Yes"
+                                    },
+                                    {
+                                        "description": null,
+                                        "label": "No"
+                                    }
+                                ],
+                                "question": "Remember?"
+                            }
+                        ]
+                    },
+                    "name": "AskUserQuestion",
+                    "permission": {
+                        "status": "pending"
+                    },
+                    "state": "running"
+                }
+            }
+        ],
+        "hasReadyEvent": false,
+        "latestUsage": null,
+        "visibleBlocks": [
+            {
+                "createdAt": 1755000000000,
+                "id": "agy-q-empty",
+                "kind": "tool-call",
+                "localId": null,
+                "tool": {
+                    "id": "agy-q-empty",
+                    "input": {
+                        "questions": [
+                            {
+                                "allowFreeText": true,
+                                "header": null,
+                                "multiSelect": false,
+                                "options": [
+                                    {
+                                        "description": null,
+                                        "label": "Auto"
+                                    },
+                                    {
+                                        "description": null,
+                                        "label": "Prompt"
+                                    }
+                                ],
+                                "question": "Save location?"
+                            },
+                            {
+                                "allowFreeText": true,
+                                "header": null,
+                                "multiSelect": false,
+                                "options": [
+                                    {
+                                        "description": null,
+                                        "label": "Yes"
+                                    },
+                                    {
+                                        "description": null,
+                                        "label": "No"
+                                    }
+                                ],
+                                "question": "Remember?"
+                            }
+                        ]
+                    },
+                    "name": "AskUserQuestion",
+                    "permission": {
+                        "status": "pending"
+                    },
+                    "state": "running"
+                }
+            }
+        ]
+    },
+    "fixtureVersion": 1,
+    "input": {
+        "agentState": {
+            "completedRequests": {},
+            "requests": {
+                "agy-question-1": {
+                    "arguments": {
+                        "questions": [
+                            {
+                                "allowFreeText": true,
+                                "header": null,
+                                "multiSelect": false,
+                                "options": [
+                                    {
+                                        "description": null,
+                                        "label": "Auto"
+                                    },
+                                    {
+                                        "description": null,
+                                        "label": "Prompt"
+                                    }
+                                ],
+                                "question": "Save location?"
+                            },
+                            {
+                                "allowFreeText": true,
+                                "header": null,
+                                "multiSelect": false,
+                                "options": [
+                                    {
+                                        "description": null,
+                                        "label": "Yes"
+                                    },
+                                    {
+                                        "description": null,
+                                        "label": "No"
+                                    }
+                                ],
+                                "question": "Remember?"
+                            }
+                        ]
+                    },
+                    "createdAt": 1755000000001,
+                    "tool": "AskUserQuestion",
+                    "toolCallId": "agy-q-empty"
+                }
+            }
+        },
+        "messages": [
+            {
+                "content": {
+                    "content": {
+                        "data": {
+                            "callId": "agy-q-empty",
+                            "input": {
+                                "questions": []
+                            },
+                            "name": "AskUserQuestion",
+                            "status": "pending",
+                            "type": "tool-call"
+                        },
+                        "type": "codex"
+                    },
+                    "role": "agent"
+                },
+                "createdAt": 1755000000000,
+                "id": "agy-native-question-call",
+                "localId": null,
+                "seq": 1
+            }
+        ],
+        "options": {
+            "hasMoreMessages": false
+        }
+    },
+    "name": "agy-native-question-decoded-form-fallback"
+}

@@ -25,6 +25,7 @@ class MemoryTranscript {
     rows: AgyNativeStep[] = [];
     maxIndex = vi.fn(async () => this.rows.at(-1)?.index ?? -1);
     read = vi.fn(async (from: number) => this.rows.filter(row => row.index >= from).slice(0, 512));
+    latestExecutionFailure = vi.fn(async (): Promise<{ executionId: string; lastStepIndex: number } | null> => null);
     close = vi.fn();
     append(data: Partial<AgyNativeStep>) { const row = step(this.rows.length, data); this.rows.push(row); return row.index; }
     update(index: number, data: Partial<AgyNativeStep>) { this.rows[index] = { ...this.rows[index]!, ...data }; }
@@ -52,6 +53,9 @@ class FakeProcess implements AgyProcess {
     });
     readonly respond = vi.fn(async (_menu: unknown, _approved: boolean, verify: () => Promise<boolean>) => {
         if (!await verify()) throw new Error('Stale approval');
+    });
+    readonly answerQuestion = vi.fn(async (_answers: unknown, verify: () => Promise<boolean>) => {
+        if (!await verify()) throw new Error('Stale question');
     });
     constructor(id: string | null) { this.sessionId = id; }
 }
@@ -379,6 +383,118 @@ describe('Antigravity native driver', () => {
         expect(h.session.thinking).toBe(false);
     });
 
+    it('reports each retry once and releases queued input on executor failure even with a stuck native TUI', async () => {
+        const h = harness();
+        h.queue.push('long conversation', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        h.acknowledge('long conversation');
+        const native = h.natives[0]!;
+        native.nativeStatus = parseAgyNativeStatus('{"agent_state":"working"}');
+        h.queue.push('continue', MODE, 'next');
+        const errors = () => h.client.sendSessionEvent.mock.calls.map(([event]) => event)
+            .filter(event => event.type === 'error').map(event => event.message);
+        const retries = Array.from({ length: 8 }, (_, i) => `API error (attempt ${i + 1}): stream idle timeout`);
+        h.transcript.append({ type: 17, error: retries[0] });
+        await waitFor(() => expect(errors()).toEqual(retries.slice(0, 1)));
+        for (const error of retries.slice(1)) h.transcript.append({ type: 17, error });
+        await waitFor(() => expect(errors()).toEqual(retries));
+        expect(h.session.thinking).toBe(true);
+        expect(native.close).not.toHaveBeenCalled();
+        expect(native.inputs).toHaveLength(1);
+
+        const lastStepIndex = await h.transcript.maxIndex();
+        h.transcript.latestExecutionFailure.mockResolvedValue({ executionId: 'execution', lastStepIndex });
+        const fatal = 'Agent execution terminated due to error.\nagent executor error: stream idle timeout';
+        h.transcript.append({ type: 17, executionId: '', error: fatal });
+        await waitFor(() => expect(h.natives[1]?.inputs).toEqual([{ text: 'continue', steer: false }]));
+        expect(native.close).toHaveBeenCalled();
+        expect(h.factory).toHaveBeenLastCalledWith('/tmp', MODE, ID);
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['one']);
+        h.acknowledge('continue'); h.finish();
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(errors()).toEqual([...retries, fatal]);
+        expect(h.session.thinking).toBe(false);
+        expect(h.client.emitMessagesConsumed).toHaveBeenLastCalledWith(['next']);
+        expect(h.client.sendSessionEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'abort-restore' }));
+    });
+
+    it('matches the terminal diagnostic to the acknowledged execution even if metadata arrives later', async () => {
+        const h = harness();
+        h.queue.push('work', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        const lastStepIndex = h.acknowledge('work');
+        h.natives[0]!.state.busy = false;
+        h.natives[0]!.nativeStatus = parseAgyNativeStatus('{"agent_state":"unknown"}');
+        h.transcript.latestExecutionFailure.mockResolvedValue({ executionId: 'previous', lastStepIndex });
+        h.transcript.append({ type: 17, executionId: '', error: 'Upstream connection closed' });
+        await waitFor(() => expect(h.transcript.latestExecutionFailure).toHaveBeenCalled());
+        expect(h.readyCount()).toBe(0);
+        expect(h.session.thinking).toBe(true);
+
+        h.transcript.latestExecutionFailure.mockResolvedValue({ executionId: 'execution', lastStepIndex });
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.session.thinking).toBe(false);
+        expect(h.client.sendSessionEvent.mock.calls.filter(([event]) => event.type === 'error')).toHaveLength(1);
+    });
+
+    it('reuses a healthy idle process after executor failure and retries transient SQLITE_BUSY metadata reads', async () => {
+        const h = harness();
+        h.queue.push('work', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        const lastStepIndex = h.acknowledge('work');
+        h.natives[0]!.state.busy = false;
+        h.transcript.latestExecutionFailure
+            .mockRejectedValueOnce(new Error('SQLITE_BUSY: database is locked'))
+            .mockResolvedValue({ executionId: 'execution', lastStepIndex });
+        h.transcript.append({ type: 17, executionId: '', error: 'Agent execution terminated due to error.' });
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.session.thinking).toBe(false);
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+        expect(h.client.sendSessionEvent.mock.calls.filter(([event]) => event.type === 'error'))
+            .toEqual([[{ type: 'error', message: 'Agent execution terminated due to error.' }]]);
+
+        h.queue.push('next', MODE, 'two');
+        await waitFor(() => expect(h.natives[0]!.inputs).toHaveLength(2));
+        h.acknowledge('next'); h.finish();
+        await waitFor(() => expect(h.readyCount()).toBe(2));
+        expect(h.factory).toHaveBeenCalledOnce();
+    });
+
+    it('keeps following a steered execution acknowledged during the final error drain', async () => {
+        const h = harness();
+        h.queue.push('first', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        const lastStepIndex = h.acknowledge('first');
+        const native = h.natives[0]!;
+        native.nativeStatus = parseAgyNativeStatus('{"agent_state":"working"}');
+        await waitFor(() => expect(h.state().steeringActive).toBe(true));
+
+        h.queue.push('steer now', MODE, 'guide');
+        expect(await h.session.steerQueuedMessage!('guide')).toEqual({ steered: true });
+
+        let steered = false;
+        h.transcript.latestExecutionFailure.mockImplementation(async () => {
+            if (!steered) {
+                steered = true;
+                h.transcript.append({ type: 14, executionId: 'steered-execution', userText: 'steer now' });
+            }
+            return { executionId: 'execution', lastStepIndex };
+        });
+        h.transcript.append({ type: 17, executionId: '', error: 'Agent execution terminated due to error.' });
+
+        await waitFor(() => expect(h.client.emitMessagesConsumed).toHaveBeenCalledWith(['guide'], { steered: true }));
+        expect(native.close).not.toHaveBeenCalled();
+        expect(h.readyCount()).toBe(0);
+        expect(h.session.thinking).toBe(true);
+
+        native.nativeStatus = parseAgyNativeStatus('{"agent_state":"idle"}');
+        h.finish('Recovered via steer');
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(native.close).not.toHaveBeenCalled();
+        expect(h.factory).toHaveBeenCalledOnce();
+        expect(h.client.sendAgySessionMessage).toHaveBeenCalledWith(expect.objectContaining({ content: 'Recovered via steer' }), ID);
+    });
+
     it('settles reasoning before the first prose snapshot and preserves that order on completion', async () => {
         const h = harness();
         h.queue.push('work', MODE, 'one');
@@ -498,5 +614,153 @@ describe('Antigravity native driver', () => {
         await waitFor(() => expect(h.readyCount()).toBe(1));
         await h.handlers.get(RPC_METHODS.Abort)!();
         expect(h.client.sendSessionEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'abort-restore' }));
+    });
+
+    it('renders and answers native ask_question steps as AskUserQuestion cards without failing the turn', async () => {
+        const h = harness();
+        h.queue.push('ask me', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        h.acknowledge('ask me');
+        const q1Text = '扫描完成后触发“自动导出”时，在桌面端希望如何确定保存位置？';
+        const q1Opt1 = '(Recommended) 自动保存到原视频同目录默认不重名文件';
+        const q1Opt2 = '在扫描完成后自动打开导出窗口';
+        const q2Text = '两个勾选框是否需要记住上次设置？';
+        const q2Opt1 = '(Recommended) 记住勾选状态';
+        const q2Opt2 = '每次重启恢复为不勾选';
+        const stepIdx = h.transcript.append({
+            type: 132, status: 9, terminal: false,
+            tool: {
+                id: 'call-q-native', name: 'ask_question', summary: '', output: '',
+                input: {
+                    questions: [
+                        { is_multi_select: false, options: [q1Opt1, q1Opt2], question: q1Text },
+                        { is_multi_select: false, options: [q2Opt1, q2Opt2], question: q2Text },
+                    ],
+                },
+            },
+            permission: {
+                kind: 'question', variant: 22, action: 'ask_question', target: q1Text, description: '', reason: '',
+                questions: [
+                    { question: q1Text, options: [{ id: '1', text: q1Opt1 }, { id: '2', text: q1Opt2 }], multiSelect: false },
+                    { question: q2Text, options: [{ id: '1', text: q2Opt1 }, { id: '2', text: q2Opt2 }], multiSelect: false },
+                ],
+            },
+        });
+        h.natives[0]!.state = {
+            ...h.natives[0]!.state,
+            kind: 'question',
+            busy: true,
+            question: {
+                index: 1, total: 2, prompt: q1Text, multiSelect: false, selected: 1, writingIn: false, writeInText: '', identity: 'native-q',
+                options: [
+                    { index: 1, text: q1Opt1, checked: false, writeIn: false },
+                    { index: 2, text: q1Opt2, checked: false, writeIn: false },
+                    { index: 3, text: 'Write-in...', checked: false, writeIn: true },
+                ],
+            },
+        };
+        h.natives[0]!.answerQuestion.mockImplementation(async (_answers, verify) => {
+            if (!await verify()) throw new Error('Stale question');
+            h.transcript.update(stepIdx, {
+                status: 3, terminal: true, permission: undefined,
+                questionDecision: { cancelled: false, responses: [{ selectedOptionIds: ['1'], writeInResponse: '', skipped: false }, { selectedOptionIds: ['1'], writeInResponse: '', skipped: false }] },
+            });
+            h.natives[0]!.state = { kind: 'prompt', busy: true, mode: 'default', editor: '', footer: 'esc to cancel', lines: [] };
+        });
+
+        await waitFor(() => expect(Object.values(h.state().requests ?? {})).toContainEqual(expect.objectContaining({
+            tool: 'AskUserQuestion',
+            toolCallId: 'call-q-native',
+        })));
+        expect(h.client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'tool-call',
+            callId: 'call-q-native',
+            name: 'AskUserQuestion',
+        }));
+
+        const replyId = Object.keys(h.state().requests!)[0]!;
+        await h.handlers.get(RPC_METHODS.Permission)!({ id: replyId, approved: true, answers: { '0': [q1Opt1], '1': [q2Opt1] } });
+        expect(h.natives[0]!.answerQuestion).toHaveBeenCalledWith(
+            [
+                { optionIndices: [0], expectedOptions: [q1Opt1, q1Opt2] },
+                { optionIndices: [0], expectedOptions: [q2Opt1, q2Opt2] },
+            ],
+            expect.any(Function)
+        );
+        expect(h.state().completedRequests?.[replyId]).toMatchObject({
+            status: 'approved',
+            answers: { '0': [q1Opt1], '1': [q2Opt1] },
+        });
+        h.finish('Got it');
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+    });
+
+    it('uses the decoded native question form when tool.input has an empty questions array', async () => {
+        const h = harness();
+        h.queue.push('ask decoded', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        h.acknowledge('ask decoded');
+        const stepIdx = h.transcript.append({
+            type: 132, status: 9, terminal: false,
+            tool: { id: 'call-q-empty-input', name: 'ask_question', summary: '', output: '', input: { questions: [] } },
+            permission: {
+                kind: 'question', variant: 22, action: 'ask_question', target: 'Step 1?', description: '', reason: '',
+                questions: [
+                    { question: 'Step 1?', options: [{ id: '1', text: 'Alpha' }, { id: '2', text: 'Beta' }], multiSelect: false },
+                    { question: 'Step 2?', options: [{ id: '1', text: 'One' }, { id: '2', text: 'Two' }], multiSelect: true },
+                ],
+            },
+        });
+        h.natives[0]!.state = {
+            ...h.natives[0]!.state,
+            kind: 'question',
+            busy: true,
+            question: {
+                index: 1, total: 2, prompt: 'Step 1?', multiSelect: false, selected: 1, writingIn: false, writeInText: '', identity: 'native-q-2',
+                options: [
+                    { index: 1, text: 'Alpha', checked: false, writeIn: false },
+                    { index: 2, text: 'Beta', checked: false, writeIn: false },
+                    { index: 3, text: 'Write-in...', checked: false, writeIn: true },
+                ],
+            },
+        };
+        h.natives[0]!.answerQuestion.mockImplementation(async (_answers, verify) => {
+            if (!await verify()) throw new Error('Stale question');
+            h.transcript.update(stepIdx, {
+                status: 3, terminal: true, permission: undefined,
+                questionDecision: {
+                    cancelled: false,
+                    responses: [
+                        { selectedOptionIds: ['1'], writeInResponse: '', skipped: false },
+                        { selectedOptionIds: ['2'], writeInResponse: '', skipped: false },
+                    ],
+                },
+            });
+            h.natives[0]!.state = { kind: 'prompt', busy: true, mode: 'default', editor: '', footer: 'esc to cancel', lines: [] };
+        });
+
+        await waitFor(() => expect(Object.values(h.state().requests ?? {})).toContainEqual(expect.objectContaining({
+            tool: 'AskUserQuestion',
+            toolCallId: 'call-q-empty-input',
+        })));
+        const expectedQuestions = [
+            { question: 'Step 1?', header: null, options: [{ label: 'Alpha', description: null }, { label: 'Beta', description: null }], multiSelect: false },
+            { question: 'Step 2?', header: null, options: [{ label: 'One', description: null }, { label: 'Two', description: null }], multiSelect: true },
+        ];
+        expect(h.client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'tool-call',
+            callId: 'call-q-empty-input',
+            name: 'AskUserQuestion',
+            input: { questions: expectedQuestions },
+        }));
+
+        const replyId = Object.keys(h.state().requests!)[0]!;
+        await h.handlers.get(RPC_METHODS.Permission)!({ id: replyId, approved: true, answers: { '0': ['Alpha'], '1': ['Two'] } });
+        h.finish('Done');
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        const toolCalls = h.client.sendAgentMessage.mock.calls
+            .map(([msg]) => msg)
+            .filter(msg => msg?.type === 'tool-call' && msg.callId === 'call-q-empty-input');
+        expect(toolCalls.at(-1)?.input).toEqual({ questions: expectedQuestions });
     });
 });

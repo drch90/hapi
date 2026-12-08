@@ -256,7 +256,7 @@ struct QuestionAnswerFormView: View {
             if form.cursorQuestion {
                 Button("Skip") { submit(.deny) }
                     .accessibilityIdentifier("question-skip")
-            } else if !form.fields[index].options.isEmpty {
+            } else if !form.fields[index].options.isEmpty && (form.nestedAnswers || form.fields[index].allowsCustomAnswer) {
                 let expanded = draft.showsText(at: index, in: form)
                 Button {
                     draft.toggleText(at: index, in: form)

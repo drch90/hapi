@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AgyTranscriptCursor, decodeAgyStep, matchesAgyReceipt, type AgyNativeStep } from './transcript';
+import { AgyTranscriptCursor, decodeAgyExecutionFailure, decodeAgyStep, matchesAgyReceipt, type AgyNativeStep } from './transcript';
 
 function varint(value: number): number[] {
     const result: number[] = [];
@@ -16,6 +16,57 @@ const decode = (...parts: Uint8Array[]) => decodeAgyStep({ idx: 3, step_type: 13
     step_payload: Uint8Array.from(parts.flatMap(part => [...part])) });
 
 describe('native Antigravity trajectory', () => {
+    it('reads retry and final ERROR_MESSAGE details from field 24.3', () => {
+        const retry = 'API error (attempt 1): stream idle timeout';
+        const summary = 'Agent execution terminated due to error.';
+        const cause = 'agent executor error: stream idle timeout';
+        const error = (...details: Uint8Array[]) => decode(number(1, 17), number(4, 3), message(24, message(3, ...details)));
+        expect(error(string(2, retry)).error).toBe(retry);
+        expect(error(string(1, summary), string(2, cause), string(3, 'long stack trace'), string(9, cause)).error)
+            .toBe(`${summary}\n${cause}`);
+        expect(error(string(1, cause), string(2, cause)).error).toBe(cause);
+        expect(error(string(3, 'full error')).error).toBe('full error');
+        expect(error(string(9, 'model error')).error).toBe('model error');
+        expect(decode(number(1, 17), message(31, string(2, 'step error'))).error).toBe('step error');
+    });
+
+    it('identifies a failed executor by its termination reason, execution ID and last step', () => {
+        const metadata = (...parts: Uint8Array[]) => Uint8Array.from(parts.flatMap(part => [...part]));
+        expect(decodeAgyExecutionFailure(metadata(number(1, 1), number(3, 393), string(9, 'run'))))
+            .toEqual({ executionId: 'run', lastStepIndex: 393 });
+        expect(decodeAgyExecutionFailure(metadata(number(1, 1), string(9, 'first-step'))))
+            .toEqual({ executionId: 'first-step', lastStepIndex: 0 });
+        expect(decodeAgyExecutionFailure(metadata(number(1, 4), number(3, 393), string(9, 'run')))).toBeNull();
+        expect(decodeAgyExecutionFailure(metadata(number(1, 1), number(3, 393)))).toBeNull();
+    });
+
+    it('detects terminal execution failure only when the diagnostic follows last_step_idx for the active receipt', async () => {
+        const receipt = { ...decode(number(1, 14), number(4, 3), message(5, string(12, 'run-1')), message(19, string(2, 'hi'))), index: 0 };
+        const retry = { ...decode(number(1, 17), number(4, 3), message(5, string(12, 'run-1')), message(24, message(3, string(2, 'retry')))), index: 1 };
+        const fatal = { ...decode(number(1, 17), number(4, 3), message(24, message(3, string(1, 'fatal')))), index: 2 };
+        let failure: { executionId: string; lastStepIndex: number } | null = { executionId: 'run-1', lastStepIndex: 1 };
+        const rows: AgyNativeStep[] = [receipt, retry];
+        const source = {
+            maxIndex: async () => rows.at(-1)!.index,
+            read: async (from: number) => rows.filter(row => row.index >= from),
+            latestExecutionFailure: async () => failure,
+            close() {},
+        };
+        const cursor = new AgyTranscriptCursor(source, 0);
+        await cursor.refresh();
+        expect(await cursor.endedWithError(new Set([0]))).toBe(false);
+
+        rows.push(fatal);
+        await cursor.refresh();
+        expect(await cursor.endedWithError(new Set([0]))).toBe(true);
+
+        failure = { executionId: 'run-1', lastStepIndex: 0 };
+        expect(await cursor.endedWithError(new Set([0]))).toBe(false);
+
+        failure = { executionId: 'other-run', lastStepIndex: 1 };
+        expect(await cursor.endedWithError(new Set([0]))).toBe(false);
+    });
+
     it('decodes per-call input, output, cache and thinking without treating execution as a request id', () => {
         const step = decode(number(1, 15), number(4, 3), message(5,
             string(12, 'shared-execution'),
@@ -101,6 +152,47 @@ describe('native Antigravity trajectory', () => {
     it('keeps unknown interactions unsupported and handles failed tools without output', () => {
         expect(decode(message(56, message(23))).permission).toMatchObject({ kind: 'unsupported', variant: 23 });
         expect(decode(number(4, 7), message(31, string(1, 'permission denied')))).toMatchObject({ terminal: true, failed: true, error: 'permission denied' });
+    });
+
+    it('decodes ask_question requested interactions (variant 22) and completed question responses', () => {
+        const q1 = message(1,
+            string(1, 'Save location?'),
+            message(2, string(1, '1'), string(2, '(Recommended) Auto')),
+            message(2, string(1, '2'), string(2, 'Prompt')),
+            number(3, 0));
+        const q2 = message(1,
+            string(1, 'Flags?'),
+            message(2, string(1, '1'), string(2, 'Remember')),
+            message(2, string(1, '2'), string(2, 'Auto export')),
+            number(3, 1));
+        const pending = decode(number(1, 132), number(4, 9),
+            message(5, message(4, string(1, 'call-q'), string(2, 'ask_question'), string(3, '{"questions":[]}'))),
+            message(56, message(22, q1, q2)));
+        expect(pending.permission).toEqual({
+            kind: 'question',
+            variant: 22,
+            action: 'ask_question',
+            target: 'Save location?',
+            description: '',
+            reason: '',
+            questions: [
+                { question: 'Save location?', options: [{ id: '1', text: '(Recommended) Auto' }, { id: '2', text: 'Prompt' }], multiSelect: false },
+                { question: 'Flags?', options: [{ id: '1', text: 'Remember' }, { id: '2', text: 'Auto export' }], multiSelect: true },
+            ],
+        });
+
+        const answered = decode(number(1, 132), number(4, 3),
+            message(147, message(2, message(22,
+                message(1, string(4, '1')),
+                message(1, string(4, '1'), string(4, '2'), string(5, 'custom note')),
+                number(2, 0)))));
+        expect(answered.questionDecision).toEqual({
+            cancelled: false,
+            responses: [
+                { selectedOptionIds: ['1'], writeInResponse: '', skipped: false },
+                { selectedOptionIds: ['1', '2'], writeInResponse: 'custom note', skipped: false },
+            ],
+        });
     });
 
     it('rejects unknown storage formats and malformed protobufs', () => {

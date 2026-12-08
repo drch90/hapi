@@ -175,7 +175,9 @@ function normalizeEcho(text: string): string {
 /** agy's question tool; its permission request must reach the user. */
 export function isAgyQuestionRequest(request: PermissionRequest): boolean {
     const input = request.rawInput as { questions?: unknown } | undefined;
-    return Array.isArray(input?.questions) || /\bask_question\b/.test(request.title ?? '');
+    return Array.isArray(input?.questions)
+        || (typeof input?.questions === 'string' && questionCardInputFromToolCall(input) !== null)
+        || /\bask_question\b/.test(request.title ?? '');
 }
 
 const AGY_SAFE_HAPI_MCP_TOOL_NAMES = new Set<string>(AGY_SAFE_HAPI_MCP_TOOLS);
@@ -237,7 +239,9 @@ export function resolveAgyHapiMcpAutoApproval(
 
 /** agy's ask_question tool call (titled "Run ask_question"), as the question card. */
 function asQuestionCard(message: AgentMessage): { message: AgentMessage; shownLabels: string[][] | null } {
-    if (message.type !== 'tool_call' || !/\bask_question\b/.test(message.name)) return { message, shownLabels: null };
+    if (message.type !== 'tool_call' || (message.nativeName !== 'ask_question' && !/\bask_question\b/.test(message.name))) {
+        return { message, shownLabels: null };
+    }
     const input = questionCardInputFromToolCall(message.input);
     if (!input) return { message, shownLabels: null };
     return {

@@ -27,13 +27,15 @@ public struct AskQuestion: Equatable, Sendable {
     public let question: String
     public let options: [AskOption]
     public let multiSelect: Bool
+    public let allowFreeText: Bool
 
-    public init(id: String?, header: String?, question: String, options: [AskOption], multiSelect: Bool) {
+    public init(id: String?, header: String?, question: String, options: [AskOption], multiSelect: Bool, allowFreeText: Bool = true) {
         self.id = id
         self.header = header
         self.question = question
         self.options = options
         self.multiSelect = multiSelect
+        self.allowFreeText = allowFreeText
     }
 
     /// The flat-answers key: stable id when present, else the index (web parity).
@@ -57,8 +59,18 @@ private func trimmedString(_ value: JSONValue?) -> String? {
 /// Cursor dialect adds `prompt`/`title`/`allowMultiple` synonyms and stable
 /// ids; both collapse to the same `AskQuestion` list.
 public func parseAskUserQuestions(_ input: JSONValue?, cursorDialect: Bool) -> [AskQuestion] {
-    guard let root = input?.objectValue,
-          let rawQuestions = root["questions"]?.arrayValue else {
+    guard let root = input?.objectValue else {
+        return []
+    }
+    let rawQuestions: [JSONValue]
+    if let direct = root["questions"]?.arrayValue {
+        rawQuestions = direct
+    } else if let encoded = root["questions"]?.stringValue,
+              let data = encoded.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(JSONValue.self, from: data),
+              let array = decoded.arrayValue {
+        rawQuestions = array
+    } else {
         return []
     }
     let requestTitle = cursorDialect ? (trimmedString(root["title"]) ?? "") : ""
@@ -71,6 +83,7 @@ public func parseAskUserQuestions(_ input: JSONValue?, cursorDialect: Bool) -> [
         let header: String
         let multiSelect: Bool
         let questionId: String?
+        let allowFreeText: Bool
         if cursorDialect {
             question = trimmedString(object["prompt"]) ?? trimmedString(object["question"]) ?? ""
             header = trimmedString(object["title"]) ?? trimmedString(object["header"]) ?? ""
@@ -78,21 +91,29 @@ public func parseAskUserQuestions(_ input: JSONValue?, cursorDialect: Bool) -> [
                 || object["multiSelect"]?.boolValue == true
             let rawId = trimmedString(object["id"]) ?? ""
             questionId = rawId.isEmpty ? String(questions.count) : rawId
+            allowFreeText = false
         } else {
             question = trimmedString(object["question"]) ?? ""
             header = trimmedString(object["header"]) ?? ""
             multiSelect = object["multiSelect"]?.boolValue == true
+                || object["is_multi_select"]?.boolValue == true
             questionId = nil
+            allowFreeText = object["allowFreeText"]?.boolValue != false
         }
 
         var options: [AskOption] = []
         for rawOption in object["options"]?.arrayValue ?? [] {
+            if let stringOption = trimmedString(rawOption) {
+                guard !stringOption.isEmpty else { continue }
+                options.append(AskOption(id: cursorDialect ? stringOption : nil, label: stringOption, description: nil))
+                continue
+            }
             guard let optionObject = rawOption.objectValue else { continue }
             let label: String
             if cursorDialect {
                 label = trimmedString(optionObject["label"]) ?? trimmedString(optionObject["id"]) ?? ""
             } else {
-                label = trimmedString(optionObject["label"]) ?? ""
+                label = trimmedString(optionObject["label"]) ?? trimmedString(optionObject["text"]) ?? ""
             }
             guard !label.isEmpty else { continue }
             let optionId: String?
@@ -116,7 +137,8 @@ public func parseAskUserQuestions(_ input: JSONValue?, cursorDialect: Bool) -> [
             header: effectiveHeader,
             question: question,
             options: options,
-            multiSelect: multiSelect
+            multiSelect: multiSelect,
+            allowFreeText: allowFreeText
         ))
     }
     return questions

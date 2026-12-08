@@ -9,11 +9,12 @@ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import type { AgySession } from '../session';
 import type { AgyMode } from '../types';
 import { AgySteering, type AgySteerTarget } from '../steering';
+import { QUESTION_TOOL_NAME } from '../agyQuestion';
 import { normalizeAgyTool } from '../messages';
 import { AgyIndeterminateDeliveryError, normalizeAgyInput } from './delivery';
 import { createAgyProcess, type AgyProcess } from './nativeProcess';
 import { AgyTranscript, AgyTranscriptCursor, matchesAgyReceipt, type AgyNativeStep, type AgyTranscriptSource } from './transcript';
-import { AgyPtyPermissionHandler } from './permissionHandler';
+import { AgyPtyPermissionHandler, questionCardInputFromNative } from './permissionHandler';
 import { listAgyModels } from '@/modules/common/agyModels';
 import { isAgyStatusReadyForInput } from './nativeStatus';
 import { formatAgyConfig, formatAgyContext, formatAgyHelp, formatAgyModels, formatAgyUsage, resolveAgyCommand, type AgyCommand } from '../commands';
@@ -46,7 +47,7 @@ type Delivery = {
     receipt: ReturnType<typeof deferred>;
     submitted: boolean;
 };
-type Emission = { text?: string; thinking?: string; live?: boolean; thinkingLive?: boolean; sentAt: number; tool?: string; result?: string; error?: string };
+type Emission = { text?: string; thinking?: string; live?: boolean; thinkingLive?: boolean; sentAt: number; tool?: string; result?: string; error?: string; questionInput?: ReturnType<typeof questionCardInputFromNative> };
 type Turn = {
     prompt: string;
     input: string;
@@ -143,7 +144,7 @@ export class AgyPtyDriver extends RemoteLauncherBase {
         this.session.onSessionFound(id);
         owner.permissions = new AgyPtyPermissionHandler(this.session.client, owner.process, transcript,
             () => this.owner === owner && !owner.retiring && !owner.failure && this.turn?.owner === owner && !this.turn.stopped,
-            () => this.stop(), error => { owner.failure = error; });
+            () => this.stop(), error => { owner.failure = error; }, this.session.path);
         if (transcript.title) this.syncTitle(await transcript.title());
         this.session.client.emitSessionReady();
         return true;
@@ -323,8 +324,25 @@ export class AgyPtyDriver extends RemoteLauncherBase {
         if (step.tool) {
             const tool = step.tool;
             const status = step.terminal ? step.failed ? 'failed' as const : 'completed' as const : step.status === 9 ? 'pending' as const : 'in_progress' as const;
-            const call = normalizeAgyTool({ type: 'tool_call', id: tool.id, name: tool.name, input: tool.input, status,
-                ...(tool.summary ? { title: tool.summary } : {}) });
+            const decodedQuestions = step.permission?.kind === 'question' && step.permission.questions?.length
+                ? step.permission.questions
+                : step.questions?.length
+                    ? step.questions
+                    : undefined;
+            if (decodedQuestions) {
+                previous.questionInput = questionCardInputFromNative(decodedQuestions);
+            }
+            const call = decodedQuestions || previous.questionInput
+                ? {
+                    type: 'tool_call' as const,
+                    id: tool.id,
+                    name: QUESTION_TOOL_NAME,
+                    input: decodedQuestions ? questionCardInputFromNative(decodedQuestions) : previous.questionInput,
+                    status,
+                    ...(tool.summary ? { title: tool.summary } : {}),
+                }
+                : normalizeAgyTool({ type: 'tool_call', id: tool.id, name: tool.name, input: tool.input, status,
+                    ...(tool.summary ? { title: tool.summary } : {}) });
             const key = JSON.stringify(call);
             if (previous.tool !== key) {
                 this.session.client.sendAgentMessage(convertAgentMessage(call));
@@ -354,7 +372,7 @@ export class AgyPtyDriver extends RemoteLauncherBase {
             this.receive(turn, step);
             this.emit(turn, step);
         }
-        turn.owner!.permissions!.sync(turn.cursor!.steps.values());
+        turn.owner!.permissions!.sync(turn.cursor!.steps.values(), turn.cursor!.startIndex);
         this.steering.setTarget(this.canSteer(turn) ? turn.target : null);
     }
 
@@ -362,10 +380,18 @@ export class AgyPtyDriver extends RemoteLauncherBase {
         const owner = turn.owner!;
         let blockedSince: number | null = null;
         let readFailureSince: number | null = null;
+        const isIdle = () => owner.process.state.kind === 'prompt' && !owner.process.state.busy && owner.process.state.editor === ''
+            && owner.process.nativeStatus !== null && isAgyStatusReadyForInput(owner.process.nativeStatus);
         while (!turn.stopped && !this.shouldExit) {
             if (owner.retiring || owner.failure || owner.process.failure) throw owner.failure ?? owner.process.failure ?? new Error('Antigravity stopped');
+            let endedWithError = false;
             try {
                 await this.refresh(turn);
+                endedWithError = turn.acknowledged && await turn.cursor!.endedWithError(turn.receipts);
+                if (endedWithError) {
+                    await this.refresh(turn, true);
+                    endedWithError = await turn.cursor!.endedWithError(turn.receipts);
+                }
                 readFailureSince = null;
             } catch (error) {
                 if (!/SQLITE_BUSY|database is locked/.test(String(error))) throw error;
@@ -374,12 +400,20 @@ export class AgyPtyDriver extends RemoteLauncherBase {
                 await owner.process.waitForChange();
                 continue;
             }
+            if (turn.stopped || this.shouldExit) return;
+            if (endedWithError) {
+                turn.pending?.receipt.reject(new AgyIndeterminateDeliveryError('Antigravity execution failed before confirming guidance'));
+                turn.pending = null;
+                turn.finished = true;
+                if (owner.transcript!.title) this.syncTitle(await owner.transcript!.title());
+                if (!isIdle() || !turn.cursor!.settled) await this.retire(owner);
+                return;
+            }
             const state = owner.process.state;
             // A very short response can finish between screen polls. Its new
             // planner step is also evidence that the native turn actually ran.
             if (state.busy || [...turn.cursor!.steps.values()].some(step => step.type === 15)) turn.sawBusy = true;
-            const idle = state.kind === 'prompt' && !state.busy && state.editor === ''
-                && owner.process.nativeStatus !== null && isAgyStatusReadyForInput(owner.process.nativeStatus);
+            const idle = isIdle();
             const waiting = [...turn.cursor!.steps.values()].some(step => step.permission);
             if (waiting && !owner.permissions!.pending) {
                 blockedSince ??= Date.now();
@@ -394,9 +428,7 @@ export class AgyPtyDriver extends RemoteLauncherBase {
                 // final snapshots. A DONE tool alone never finishes the turn.
                 if (Date.now() - turn.idleSince >= 150) {
                     await this.refresh(turn, true);
-                    if (owner.process.state.kind === 'prompt' && !owner.process.state.busy && owner.process.state.editor === ''
-                        && owner.process.nativeStatus !== null && isAgyStatusReadyForInput(owner.process.nativeStatus)
-                        && turn.cursor!.settled && !owner.permissions!.pending) {
+                    if (isIdle() && turn.cursor!.settled && !owner.permissions!.pending) {
                         turn.pending?.receipt.reject(new AgyIndeterminateDeliveryError('Antigravity became idle before confirming guidance'));
                         turn.pending = null;
                         turn.finished = true;

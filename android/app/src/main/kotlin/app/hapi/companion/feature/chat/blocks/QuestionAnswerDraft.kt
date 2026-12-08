@@ -43,7 +43,7 @@ internal class QuestionAnswerForm(tool: ChatToolCall) {
             override val options get() = ask.options
             override val multiple get() = ask.multiSelect
             override val required get() = true
-            override val allowsCustomAnswer get() = !stableOptionIds
+            override val allowsCustomAnswer get() = !stableOptionIds && ask.allowFreeText
             override val prefill get() = ""
             override val placeholder: String? get() = null
 
@@ -141,8 +141,13 @@ internal data class QuestionAnswerDraft(
 
     fun text(index: Int, form: QuestionAnswerForm): String = texts[index] ?: form.fields[index].prefill
 
-    fun showsText(index: Int, form: QuestionAnswerForm): Boolean =
-        !form.cursorQuestion && (form.fields[index].options.isEmpty() || (expanded[index] ?: text(index, form).isNotEmpty()))
+    fun showsText(index: Int, form: QuestionAnswerForm): Boolean {
+        if (form.cursorQuestion) return false
+        val field = form.fields[index]
+        if (field.options.isEmpty()) return true
+        if (!form.nestedAnswers && !field.allowsCustomAnswer) return false
+        return expanded[index] ?: text(index, form).isNotEmpty()
+    }
 
     fun isAnswered(index: Int, form: QuestionAnswerForm): Boolean =
         form.fields[index].isAnswered(selected(index), text(index, form))
@@ -219,13 +224,18 @@ internal data class QuestionAnswerDraft(
     }
 }
 
-/** Option labels may end in " (Recommended)"; render that as a badge instead. */
+/** Option labels may end in " (Recommended)" or start with "(Recommended) "; render that as a badge instead. */
 internal data class QuestionOptionTitle(val text: String, val recommended: Boolean) {
     companion object {
         private const val SUFFIX = " (Recommended)"
+        private const val PREFIX = "(Recommended) "
 
         fun of(original: String): QuestionOptionTitle {
-            val stripped = if (original.endsWith(SUFFIX)) original.dropLast(SUFFIX.length).trim() else ""
+            val stripped = when {
+                original.endsWith(SUFFIX) -> original.dropLast(SUFFIX.length).trim()
+                original.startsWith(PREFIX) -> original.removePrefix(PREFIX).trim()
+                else -> ""
+            }
             return if (stripped.isNotEmpty()) QuestionOptionTitle(stripped, true) else QuestionOptionTitle(original, false)
         }
     }

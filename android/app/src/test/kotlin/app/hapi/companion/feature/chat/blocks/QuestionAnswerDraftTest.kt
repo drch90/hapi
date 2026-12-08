@@ -149,8 +149,30 @@ class QuestionAnswerDraftTest {
 
     @Test fun recommendedSuffixBecomesABadge() {
         assertEquals(QuestionOptionTitle("Staging", true), QuestionOptionTitle.of("Staging (Recommended)"))
+        assertEquals(QuestionOptionTitle("Auto save", true), QuestionOptionTitle.of("(Recommended) Auto save"))
         assertEquals(QuestionOptionTitle(" (Recommended)", false), QuestionOptionTitle.of(" (Recommended)"))
+        assertEquals(QuestionOptionTitle("(Recommended) ", false), QuestionOptionTitle.of("(Recommended) "))
         assertEquals(QuestionOptionTitle("Prod", false), QuestionOptionTitle.of("Prod"))
+    }
+
+    @Test fun agyAskQuestionDialectAndAllowFreeTextAreRespected() {
+        val agy = QuestionAnswerForm(
+            tool(
+                "ask_question",
+                """{"questions":[{"is_multi_select":false,"options":["(Recommended) Auto","Prompt"],"question":"Save location?"},{"is_multi_select":true,"options":["Remember","Reset"],"question":"Flags?","allowFreeText":false}]}""",
+            ),
+        )
+        assertEquals(2, agy.fields.size)
+        assertFalse(agy.fields[0].multiple)
+        assertTrue(agy.fields[1].multiple)
+        assertTrue(agy.fields[0].allowsCustomAnswer)
+        assertFalse(agy.fields[1].allowsCustomAnswer)
+        val draft = QuestionAnswerDraft().select(0, 0, agy).select(0, 1, agy).select(1, 1, agy)
+        assertFalse(draft.showsText(1, agy))
+        assertEquals(
+            PermissionAction.FlatAnswers(mapOf("0" to listOf("(Recommended) Auto"), "1" to listOf("Remember", "Reset"))),
+            draft.submission(agy),
+        )
     }
 
     @Test fun cardStateFollowsPermissionAndAnswers() {

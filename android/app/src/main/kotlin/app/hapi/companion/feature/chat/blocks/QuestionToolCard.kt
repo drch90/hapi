@@ -292,7 +292,7 @@ internal fun QuestionAnswerFormView(
                     modifier = Modifier.testTag("question-skip")) {
                     Text(stringResource(R.string.chat_question_skip))
                 }
-            } else if (field.options.isNotEmpty()) {
+            } else if (field.options.isNotEmpty() && (form.nestedAnswers || field.allowsCustomAnswer)) {
                 val expanded = draft.showsText(index, form)
                 TextButton(
                     onClick = {

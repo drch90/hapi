@@ -9,8 +9,27 @@ import { logger } from '@/ui/logger';
 import { listAgyModels } from '@/modules/common/agyModels';
 import type { AgyMode, PermissionMode } from '../types';
 import { AgyIndeterminateDeliveryError, normalizeAgyInput } from './delivery';
-import { AgyTerminalScreen, readAgyTerminalState, type AgyNativeMode, type AgyTerminalPermission, type AgyTerminalState } from './terminalState';
+import { AgyTerminalScreen, matchesWrappedSegments, readAgyTerminalState, type AgyNativeMode, type AgyTerminalPermission, type AgyTerminalQuestion, type AgyTerminalState } from './terminalState';
 import { agyStatusLine, expectedAgyModelNames, isAgyStatusReadyForInput, matchesAgyStatusModel, parseAgyNativeStatus, type AgyNativeStatus } from './nativeStatus';
+
+export type AgyQuestionAnswerPlan = {
+    /** 0-based indices of options to pick from the question's options list. */
+    optionIndices: number[];
+    /** Expected ordered non-write-in option labels on this live page. */
+    expectedOptions?: readonly string[];
+    /** Optional custom write-in answer to enter via the native Write-in row. */
+    writeIn?: string;
+    /** Skip this question via Escape. */
+    skip?: boolean;
+};
+
+/** Thrown when a native question page has no Write-in row for a custom answer. */
+export class AgyQuestionWriteInUnsupportedError extends Error {
+    constructor(readonly pageIndex: number) {
+        super('Antigravity question does not support write-in answers');
+        this.name = 'AgyQuestionWriteInUnsupportedError';
+    }
+}
 
 export interface AgyProcess {
     readonly sessionId: string | null;
@@ -24,7 +43,8 @@ export interface AgyProcess {
     setMode(mode: PermissionMode): Promise<void>;
     submit(text: string, steer: boolean, beforeSubmit: () => Promise<void>): Promise<void>;
     compact(): Promise<string>;
-    respond(menu: AgyTerminalPermission, approved: boolean, revalidate: () => Promise<boolean>): Promise<void>;
+    respond(menu: AgyTerminalPermission, approved: boolean, revalidate: (menu: AgyTerminalPermission) => Promise<boolean>): Promise<void>;
+    answerQuestion(answers: readonly AgyQuestionAnswerPlan[], revalidate: (dialog: AgyTerminalQuestion) => Promise<boolean>): Promise<void>;
     waitForChange(timeoutMs?: number): Promise<void>;
     close(): Promise<void>;
 }
@@ -60,12 +80,15 @@ function envForAgy(): Record<string, string> {
     return env;
 }
 
+const NON_ONCE_PERMISSION_OPTION = /always|conversation|persist|settings\.json|remote settings|workspace|project|global|pattern|tell\b|what to do|differently|auto mode/i;
+
 /** Native once-only options are selected by their labels, never by a fixed
- * menu position. Conversation/persistent pattern grants are not equivalent. */
+ * menu position. Conversation/persistent pattern grants and amend/follow-up
+ * choices are not equivalent. */
 export function permissionOption(menu: AgyTerminalPermission, approved: boolean): number | null {
     const choices = menu.options.filter(option => approved
-        ? /^(?:Yes, |Allow\b)/.test(option.text) && !/always|conversation|persist|settings\.json|workspace|project|global|pattern/i.test(option.text)
-        : /^(?:No\b|Cancel\b|Deny\b)/.test(option.text));
+        ? /^(?:Yes\b|Allow\b)/.test(option.text) && !NON_ONCE_PERMISSION_OPTION.test(option.text)
+        : /^(?:No\b|Cancel\b|Deny\b)/.test(option.text) && !NON_ONCE_PERMISSION_OPTION.test(option.text));
     return choices.length === 1 ? choices[0]!.index : null;
 }
 
@@ -323,7 +346,7 @@ export class NativeAgyProcess implements AgyProcess {
                     idleSince ??= Date.now();
                     if (Date.now() - idleSince >= 750) throw new Error('Antigravity stopped compacting without reporting a completion result. Check /context before retrying.');
                 } else idleSince = null;
-                if (state.kind === 'permission' || state.kind === 'login' || state.kind === 'trust') {
+                if (state.kind === 'permission' || state.kind === 'question' || state.kind === 'login' || state.kind === 'trust') {
                     this.failure = new Error('Antigravity compaction requires an unexpected native interaction');
                     throw this.failure;
                 }
@@ -334,17 +357,20 @@ export class NativeAgyProcess implements AgyProcess {
         });
     }
 
-    respond(menu: AgyTerminalPermission, approved: boolean, revalidate: () => Promise<boolean>): Promise<void> {
+    respond(menu: AgyTerminalPermission, approved: boolean, revalidate: (menu: AgyTerminalPermission) => Promise<boolean>): Promise<void> {
         return this.exclusive(async () => {
             const option = permissionOption(menu, approved);
             if (option === null) throw new Error('Antigravity has no recognized one-time decision for this request');
-            const current = () => this.state.kind === 'permission' && this.state.permission?.identity === menu.identity;
+            const liveMenu = () => this.state.kind === 'permission' && this.state.permission?.identity === menu.identity
+                ? this.state.permission
+                : null;
             const confirm = async (timeoutMs: number) => {
                 const deadline = Date.now() + timeoutMs;
                 while (true) {
                     this.check();
                     await this.refreshStatus();
-                    if (!current() || !await revalidate() || !current()) throw new Error('Antigravity approval is no longer active');
+                    const active = liveMenu();
+                    if (!active || !await revalidate(active) || !liveMenu()) throw new Error('Antigravity approval is no longer active');
                     if (this.permissionPending) return;
                     if (Date.now() >= deadline) throw new Error('Antigravity did not confirm an active native approval');
                     await this.waitForChange(Math.min(75, deadline - Date.now()));
@@ -355,14 +381,246 @@ export class NativeAgyProcess implements AgyProcess {
             // assistant output or a stale screen alone cannot authorize keys.
             await confirm(2_000);
             for (let count = 0; this.state.permission?.selected !== option; count++) {
-                if (count >= menu.options.length || !current()) throw new Error('Antigravity approval menu changed');
+                if (count >= menu.options.length || !liveMenu()) throw new Error('Antigravity approval menu changed');
                 const selected = this.state.permission!.selected;
                 this.write(option < selected ? '\x1b[A' : '\x1b[B');
-                await this.until(() => !current() || this.state.permission?.selected !== selected, 2_000,
+                await this.until(() => !liveMenu() || this.state.permission?.selected !== selected, 2_000,
                     'Antigravity did not confirm the approval selection');
             }
             await confirm(0);
+            if (this.state.permission?.selected !== option) throw new Error('Antigravity approval menu changed');
             this.write('\r');
+        });
+    }
+
+    answerQuestion(answers: readonly AgyQuestionAnswerPlan[], revalidate: (dialog: AgyTerminalQuestion) => Promise<boolean>): Promise<void> {
+        return this.exclusive(async () => {
+            if (answers.length === 0) throw new Error('Antigravity question answer cannot be empty');
+            const matchesExpectedLabels = (dialog: AgyTerminalQuestion, expectedOptions: readonly string[] | undefined): boolean => {
+                if (!expectedOptions) return true;
+                const liveOptions = dialog.options.filter(opt => !opt.writeIn);
+                return liveOptions.length === expectedOptions.length
+                    && liveOptions.every((opt, idx) => {
+                        const segments = opt.segments?.length ? opt.segments : [opt.text.trim()];
+                        return opt.index === idx + 1 && matchesWrappedSegments(expectedOptions[idx]!.trim(), segments);
+                    });
+            };
+            const assertActive = async (
+                expectedPage: number,
+                checks: {
+                    expectedIdentity?: string;
+                    expectedSelected?: number;
+                    disallowSelected?: number;
+                    writingIn?: boolean;
+                    expectedCheckedRows?: ReadonlySet<number>;
+                } = {}
+            ) => {
+                this.check();
+                const expectedOptions = answers[expectedPage - 1]?.expectedOptions;
+                const matchesChecked = (dialog: AgyTerminalQuestion): boolean => {
+                    if (!checks.expectedCheckedRows) return true;
+                    return dialog.options
+                        .filter(opt => !opt.writeIn)
+                        .every(opt => Boolean(opt.checked) === checks.expectedCheckedRows!.has(opt.index));
+                };
+                const matchesState = (dialog: AgyTerminalQuestion | undefined, identity?: string): dialog is AgyTerminalQuestion =>
+                    this.state.kind === 'question'
+                    && Boolean(dialog)
+                    && dialog!.total === answers.length
+                    && dialog!.index === expectedPage
+                    && (identity === undefined || dialog!.identity === identity)
+                    && (checks.expectedSelected === undefined || dialog!.selected === checks.expectedSelected)
+                    && (checks.disallowSelected === undefined || dialog!.selected !== checks.disallowSelected)
+                    && (checks.writingIn === undefined || dialog!.writingIn === checks.writingIn)
+                    && matchesExpectedLabels(dialog!, expectedOptions)
+                    && matchesChecked(dialog!);
+                const liveDialog = this.state.question;
+                if (!matchesState(liveDialog, checks.expectedIdentity)
+                    || !await revalidate(liveDialog)
+                    || !matchesState(this.state.question, liveDialog.identity)) {
+                    throw new Error('Antigravity question is no longer active');
+                }
+            };
+            const moveTo = async (expectedPage: number, expectedIdentity: string, targetRow: number) => {
+                for (let step = 0; this.state.question?.selected !== targetRow; step++) {
+                    const current = this.state.question;
+                    if (this.state.kind !== 'question' || !current || current.index !== expectedPage
+                        || current.identity !== expectedIdentity || step >= current.options.length + 2) {
+                        throw new Error('Antigravity question menu changed');
+                    }
+                    const selected = current.selected;
+                    this.write(targetRow < selected ? '\x1b[A' : '\x1b[B');
+                    // Wait for the updated question frame rather than resolving on a
+                    // transient partial-redraw 'other' frame between VT chunks.
+                    await this.until(
+                        () => this.state.kind === 'prompt'
+                            || (this.state.kind === 'question'
+                                && (this.state.question?.index !== expectedPage
+                                    || this.state.question?.identity !== expectedIdentity
+                                    || this.state.question?.selected !== selected)),
+                        2_000,
+                        'Antigravity did not confirm question navigation'
+                    );
+                }
+            };
+            const waitAdvance = async (expectedPage: number, isLast: boolean) => {
+                await this.until(
+                    () => isLast
+                        ? this.state.kind !== 'question'
+                        : this.state.kind === 'prompt' || (this.state.kind === 'question' && this.state.question?.index === expectedPage + 1),
+                    3_000,
+                    isLast ? 'Antigravity did not accept the question submission' : 'Antigravity did not advance to the next question'
+                );
+            };
+
+            const currentPage = this.state.kind === 'question'
+                && this.state.question
+                && this.state.question.total === answers.length
+                && this.state.question.index >= 1
+                && this.state.question.index <= answers.length
+                ? this.state.question.index
+                : 1;
+
+            // A recoverable failure re-offers the entire form. Native retains
+            // answers on earlier pages, so revisit them to replace revised
+            // answers or clear them when the user skips the form.
+            for (let page = currentPage; page > 1; page--) {
+                await assertActive(page, { writingIn: false });
+                this.write('\x1b[D'); // Native Left / Back, outside the write-in editor.
+                await this.until(
+                    () => this.state.kind === 'prompt'
+                        || (this.state.kind === 'question' && this.state.question?.index === page - 1),
+                    3_000,
+                    'Antigravity did not return to the previous question'
+                );
+            }
+
+            for (let qIndex = 0; qIndex < answers.length; qIndex++) {
+                const page = qIndex + 1;
+                const isLast = qIndex === answers.length - 1;
+                await this.until(
+                    () => this.state.kind === 'question' && this.state.question?.index === page,
+                    3_000,
+                    'Antigravity did not show the expected question'
+                );
+                await assertActive(page);
+                const qState = this.state.question!;
+                const pageIdentity = qState.identity;
+                const plan = answers[qIndex]!;
+                const writeInOption = qState.options.find(opt => opt.writeIn);
+                const writeInRow = writeInOption?.index;
+                const optionRows = [...new Set(plan.optionIndices)]
+                    .filter(idx => Number.isInteger(idx) && idx >= 0)
+                    .sort((a, b) => a - b)
+                    .map(idx => idx + 1)
+                    .filter(row => qState.options.some(opt => opt.index === row && !opt.writeIn));
+                const rawWriteIn = plan.writeIn?.replace(/\r\n?|\n/g, ' ').trim() ?? '';
+                const writeIn = rawWriteIn ? normalizeAgyInput(rawWriteIn) : '';
+
+                if (plan.skip) {
+                    await assertActive(page, { expectedIdentity: pageIdentity });
+                    this.write('\x1b');
+                    await waitAdvance(page, isLast);
+                    continue;
+                }
+                if (writeIn && writeInRow === undefined) {
+                    throw new AgyQuestionWriteInUnsupportedError(qIndex);
+                }
+                if (optionRows.length === 0 && !writeIn) {
+                    throw new Error('Antigravity question answer did not match any available option');
+                }
+
+                const submitWriteIn = async (expectedCheckedRows?: ReadonlySet<number>) => {
+                    if (writeInRow === undefined) {
+                        throw new AgyQuestionWriteInUnsupportedError(qIndex);
+                    }
+                    await moveTo(page, pageIdentity, writeInRow);
+                    await assertActive(page, {
+                        expectedIdentity: pageIdentity,
+                        expectedSelected: writeInRow,
+                        writingIn: false,
+                        ...(expectedCheckedRows ? { expectedCheckedRows } : {}),
+                    });
+                    this.write('\r');
+                    await this.until(
+                        () => this.state.kind === 'question' && this.state.question?.index === page
+                            && this.state.question.identity === pageIdentity && this.state.question.writingIn,
+                        2_000,
+                        'Antigravity did not open write-in input'
+                    );
+                    await assertActive(page, {
+                        expectedIdentity: pageIdentity,
+                        writingIn: true,
+                        ...(expectedCheckedRows ? { expectedCheckedRows } : {}),
+                    });
+                    const before = this.revision;
+                    const beforeText = this.state.question?.writeInText ?? '';
+                    this.write(`\x1b[200~${writeIn}\x1b[201~`);
+                    await this.until(
+                        () => this.revision > before && this.state.kind === 'question' && this.state.question?.index === page
+                            && this.state.question.identity === pageIdentity
+                            && this.state.question.writingIn
+                            && this.state.question.writeInText.trim().length > 0
+                            && (this.state.question.writeInText !== beforeText || beforeText === writeIn),
+                        5_000,
+                        'Antigravity did not accept the write-in answer'
+                    );
+                    await assertActive(page, {
+                        expectedIdentity: pageIdentity,
+                        writingIn: true,
+                        ...(expectedCheckedRows ? { expectedCheckedRows } : {}),
+                    });
+                    this.write('\r');
+                    await waitAdvance(page, isLast);
+                };
+
+                if (qState.multiSelect) {
+                    const desiredRows = new Set(optionRows);
+                    const selectableRows = qState.options
+                        .filter(opt => !opt.writeIn)
+                        .map(opt => opt.index);
+                    for (const row of selectableRows) {
+                        const shouldBeChecked = desiredRows.has(row);
+                        const currentOption = this.state.question?.options.find(opt => opt.index === row);
+                        if (Boolean(currentOption?.checked) === shouldBeChecked) continue;
+                        await moveTo(page, pageIdentity, row);
+                        const liveOption = this.state.question?.options.find(opt => opt.index === row);
+                        if (Boolean(liveOption?.checked) === shouldBeChecked) continue;
+                        await assertActive(page, { expectedIdentity: pageIdentity, expectedSelected: row });
+                        this.write(' ');
+                        await this.until(
+                            () => this.state.kind === 'prompt'
+                                || (this.state.kind === 'question'
+                                    && (this.state.question?.index !== page
+                                        || this.state.question?.identity !== pageIdentity
+                                        || Boolean(this.state.question?.options.find(opt => opt.index === row)?.checked) === shouldBeChecked)),
+                            2_000,
+                            'Antigravity did not confirm checkbox toggle'
+                        );
+                    }
+                    if (writeIn) {
+                        await submitWriteIn(desiredRows);
+                    } else {
+                        if (writeInRow !== undefined && this.state.question?.selected === writeInRow && qState.options.some(opt => !opt.writeIn)) {
+                            await moveTo(page, pageIdentity, qState.options.find(opt => !opt.writeIn)!.index);
+                        }
+                        await assertActive(page, {
+                            expectedIdentity: pageIdentity,
+                            ...(writeInRow !== undefined ? { disallowSelected: writeInRow } : {}),
+                            expectedCheckedRows: desiredRows,
+                        });
+                        this.write('\r');
+                        await waitAdvance(page, isLast);
+                    }
+                } else if (writeIn && optionRows.length === 0) {
+                    await submitWriteIn();
+                } else {
+                    await moveTo(page, pageIdentity, optionRows[0]!);
+                    await assertActive(page, { expectedIdentity: pageIdentity, expectedSelected: optionRows[0]! });
+                    this.write('\r');
+                    await waitAdvance(page, isLast);
+                }
+            }
         });
     }
 

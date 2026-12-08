@@ -1,0 +1,155 @@
+{
+    "description": "Antigravity ACP choice-only question propagates allowFreeText: false from the pending request onto the earlier tool-call card input.",
+    "expected": {
+        "blocks": [
+            {
+                "createdAt": 1755000000000,
+                "id": "agy-q-choice-only",
+                "kind": "tool-call",
+                "localId": null,
+                "tool": {
+                    "id": "agy-q-choice-only",
+                    "input": {
+                        "questions": [
+                            {
+                                "allowFreeText": false,
+                                "header": null,
+                                "multiSelect": false,
+                                "options": [
+                                    {
+                                        "description": null,
+                                        "label": "Email"
+                                    },
+                                    {
+                                        "description": null,
+                                        "label": "Calendar"
+                                    }
+                                ],
+                                "question": "Pick a channel?"
+                            }
+                        ]
+                    },
+                    "name": "AskUserQuestion",
+                    "permission": {
+                        "status": "pending"
+                    },
+                    "state": "running"
+                }
+            }
+        ],
+        "hasReadyEvent": false,
+        "latestUsage": null,
+        "visibleBlocks": [
+            {
+                "createdAt": 1755000000000,
+                "id": "agy-q-choice-only",
+                "kind": "tool-call",
+                "localId": null,
+                "tool": {
+                    "id": "agy-q-choice-only",
+                    "input": {
+                        "questions": [
+                            {
+                                "allowFreeText": false,
+                                "header": null,
+                                "multiSelect": false,
+                                "options": [
+                                    {
+                                        "description": null,
+                                        "label": "Email"
+                                    },
+                                    {
+                                        "description": null,
+                                        "label": "Calendar"
+                                    }
+                                ],
+                                "question": "Pick a channel?"
+                            }
+                        ]
+                    },
+                    "name": "AskUserQuestion",
+                    "permission": {
+                        "status": "pending"
+                    },
+                    "state": "running"
+                }
+            }
+        ]
+    },
+    "fixtureVersion": 1,
+    "input": {
+        "agentState": {
+            "completedRequests": {},
+            "requests": {
+                "agy-q-choice-only": {
+                    "arguments": {
+                        "questions": [
+                            {
+                                "allowFreeText": false,
+                                "header": null,
+                                "multiSelect": false,
+                                "options": [
+                                    {
+                                        "description": null,
+                                        "label": "Email"
+                                    },
+                                    {
+                                        "description": null,
+                                        "label": "Calendar"
+                                    }
+                                ],
+                                "question": "Pick a channel?"
+                            }
+                        ]
+                    },
+                    "createdAt": 1755000000001,
+                    "tool": "AskUserQuestion",
+                    "toolCallId": "agy-q-choice-only"
+                }
+            }
+        },
+        "messages": [
+            {
+                "content": {
+                    "content": {
+                        "data": {
+                            "callId": "agy-q-choice-only",
+                            "input": {
+                                "questions": [
+                                    {
+                                        "header": null,
+                                        "multiSelect": false,
+                                        "options": [
+                                            {
+                                                "description": null,
+                                                "label": "Email"
+                                            },
+                                            {
+                                                "description": null,
+                                                "label": "Calendar"
+                                            }
+                                        ],
+                                        "question": "Pick a channel?"
+                                    }
+                                ]
+                            },
+                            "name": "AskUserQuestion",
+                            "status": "pending",
+                            "type": "tool-call"
+                        },
+                        "type": "codex"
+                    },
+                    "role": "agent"
+                },
+                "createdAt": 1755000000000,
+                "id": "agy-acp-question-call",
+                "localId": null,
+                "seq": 1
+            }
+        ],
+        "options": {
+            "hasMoreMessages": false
+        }
+    },
+    "name": "agy-acp-question-choice-only"
+}

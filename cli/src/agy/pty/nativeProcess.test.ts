@@ -252,4 +252,334 @@ describe('native Antigravity input serialization', () => {
 
         expect(h.write).toHaveBeenCalledExactlyOnceWith('\x1b[A');
     });
+
+    it('drives multi-question single-select, multi-select, write-in, and skip answers safely', async () => {
+        const h = harness();
+        let revision = 0;
+        vi.spyOn(h.native, 'revision', 'get').mockImplementation(() => revision);
+        const makeQ1 = () => ({
+            index: 1, total: 2, prompt: 'Location?', multiSelect: false, selected: 1, writingIn: false, writeInText: '', identity: 'q1',
+            options: [
+                { index: 1, text: '(Recommended) Auto', checked: false, writeIn: false },
+                { index: 2, text: 'Prompt', checked: false, writeIn: false },
+                { index: 3, text: 'Write-in...', checked: false, writeIn: true },
+            ],
+        });
+        const makeQ2 = () => ({
+            index: 2, total: 2, prompt: 'Flags?', multiSelect: true, selected: 1, writingIn: false, writeInText: '', identity: 'q2',
+            options: [
+                { index: 1, text: 'Remember', checked: false, writeIn: false },
+                { index: 2, text: 'Auto export', checked: false, writeIn: false },
+                { index: 3, text: 'Write-in...', checked: false, writeIn: true },
+            ],
+        });
+        h.native.state = { ...h.native.state, kind: 'question', question: makeQ1() };
+        h.write.mockImplementation(key => {
+            revision++;
+            const q = h.native.state.question;
+            if (!q) return;
+            if (q.writingIn) {
+                if (key.startsWith('\x1b[200~')) {
+                    q.writeInText = key.slice('\x1b[200~'.length, -'\x1b[201~'.length);
+                } else if (key === '\r') {
+                    h.native.state = q.index < q.total
+                        ? { ...h.native.state, kind: 'question', question: makeQ2() }
+                        : { ...h.native.state, kind: 'prompt', busy: true, question: undefined };
+                }
+                return;
+            }
+            if (key === '\x1b[B') q.selected++;
+            else if (key === '\x1b[A') q.selected--;
+            else if (key === ' ') {
+                const opt = q.options.find(item => item.index === q.selected);
+                if (opt) opt.checked = !opt.checked;
+            } else if (key === '\r') {
+                const opt = q.options.find(item => item.index === q.selected);
+                if (opt?.writeIn) {
+                    q.writingIn = true;
+                } else {
+                    h.native.state = q.index < q.total
+                        ? { ...h.native.state, kind: 'question', question: makeQ2() }
+                        : { ...h.native.state, kind: 'prompt', busy: true, question: undefined };
+                }
+            } else if (key === '\x1b') {
+                h.native.state = q.index < q.total
+                    ? { ...h.native.state, kind: 'question', question: makeQ2() }
+                    : { ...h.native.state, kind: 'prompt', busy: true, question: undefined };
+            }
+        });
+
+        await h.native.answerQuestion([
+            { optionIndices: [1] },
+            { optionIndices: [0, 1], writeIn: 'also notify' },
+        ], async () => true);
+
+        expect(h.write.mock.calls.map(([key]) => key)).toEqual([
+            '\x1b[B', '\r',
+            ' ', '\x1b[B', ' ', '\x1b[B', '\r', '\x1b[200~also notify\x1b[201~', '\r',
+        ]);
+        expect(h.native.state.kind).toBe('prompt');
+
+        h.write.mockClear();
+        h.native.state = { ...h.native.state, kind: 'question', question: makeQ1() };
+        await h.native.answerQuestion([{ optionIndices: [], skip: true }, { optionIndices: [], skip: true }], async () => true);
+        expect(h.write.mock.calls.map(([key]) => key)).toEqual(['\x1b', '\x1b']);
+    });
+
+    it('survives transient partial redraw frames, ignores write-in placeholders, and rejects unmatched non-skip answers', async () => {
+        const h = harness();
+        let revision = 0;
+        vi.spyOn(h.native, 'revision', 'get').mockImplementation(() => revision);
+        const makeQ = () => ({
+            index: 1, total: 1, prompt: 'Flags?', multiSelect: true, selected: 1, writingIn: false, writeInText: '', identity: 'q1',
+            options: [
+                { index: 1, text: 'Remember', checked: false, writeIn: false },
+                { index: 2, text: 'Write-in...', checked: false, writeIn: true },
+            ],
+        });
+        const q = makeQ();
+        h.native.state = { ...h.native.state, kind: 'question', question: q };
+
+        await expect(h.native.answerQuestion([{ optionIndices: [99] }], async () => true)).rejects.toThrow('did not match any available option');
+        expect(h.write).not.toHaveBeenCalled();
+
+        let pendingRepaint: (() => void) | null = null;
+        vi.spyOn(h.native, 'waitForChange').mockImplementation(async () => {
+            if (pendingRepaint) {
+                const fn = pendingRepaint;
+                pendingRepaint = null;
+                fn();
+            }
+        });
+        h.write.mockImplementation(key => {
+            revision++;
+            if (key === ' ') {
+                // Simulate a partial VT clear ('other') before the checked frame paints.
+                h.native.state = { ...h.native.state, kind: 'other', question: undefined };
+                pendingRepaint = () => {
+                    q.options[0]!.checked = true;
+                    h.native.state = { ...h.native.state, kind: 'question', question: q };
+                };
+            } else if (key === '\x1b[B') {
+                h.native.state = { ...h.native.state, kind: 'other', question: undefined };
+                pendingRepaint = () => {
+                    q.selected = 2;
+                    h.native.state = { ...h.native.state, kind: 'question', question: q };
+                };
+            } else if (key === '\r' && !q.writingIn) {
+                q.writingIn = true;
+                q.writeInText = 'Type your answer...'; // placeholder before paste
+            } else if (key.startsWith('\x1b[200~')) {
+                // First tick only bumps revision (e.g. status repaint) without pasting yet.
+                pendingRepaint = () => {
+                    revision++;
+                    q.writeInText = key.slice('\x1b[200~'.length, -'\x1b[201~'.length);
+                };
+            } else if (key === '\r' && q.writingIn) {
+                expect(q.writeInText).toBe('custom note');
+                h.native.state = { ...h.native.state, kind: 'prompt', busy: true, question: undefined };
+            }
+        });
+
+        await h.native.answerQuestion([{ optionIndices: [0], writeIn: 'custom note' }], async () => true);
+        expect(h.native.state.kind).toBe('prompt');
+    });
+
+    it('reconciles pre-checked multi-select options by unchecking unselected choices before submitting', async () => {
+        const h = harness();
+        const submitted: string[][] = [];
+        const q = {
+            index: 1, total: 1, prompt: 'Tools?', multiSelect: true, selected: 1, writingIn: false, writeInText: '', identity: 'q-reconcile',
+            options: [
+                { index: 1, text: 'Email', checked: true, writeIn: false },
+                { index: 2, text: 'Calendar', checked: false, writeIn: false },
+                { index: 3, text: 'Slack', checked: true, writeIn: false },
+                { index: 4, text: 'Write-in...', checked: false, writeIn: true },
+            ],
+        };
+        h.native.state = { ...h.native.state, kind: 'question', question: q };
+        h.write.mockImplementation(key => {
+            if (key === '\x1b[B') q.selected++;
+            else if (key === '\x1b[A') q.selected--;
+            else if (key === ' ') {
+                const opt = q.options.find(item => item.index === q.selected);
+                if (opt) opt.checked = !opt.checked;
+            } else if (key === '\r') {
+                submitted.push(q.options.filter(opt => !opt.writeIn && opt.checked).map(opt => opt.text));
+                h.native.state = { ...h.native.state, kind: 'prompt', busy: true, question: undefined };
+            }
+        });
+
+        await h.native.answerQuestion([{ optionIndices: [1] }], async () => true);
+        expect(submitted).toEqual([['Calendar']]);
+        expect(h.native.state.kind).toBe('prompt');
+    });
+
+    it('refuses to send question keystrokes when live option labels do not match expected order', async () => {
+        const h = harness();
+        h.native.state = {
+            ...h.native.state,
+            kind: 'question',
+            question: {
+                index: 1, total: 1, prompt: 'Pick tool?', multiSelect: false, selected: 1, writingIn: false, writeInText: '', identity: 'q-swapped',
+                options: [
+                    { index: 1, text: 'Calendar', checked: false, writeIn: false },
+                    { index: 2, text: 'Email', checked: false, writeIn: false },
+                    { index: 3, text: 'Write-in...', checked: false, writeIn: true },
+                ],
+            },
+        };
+
+        await expect(h.native.answerQuestion(
+            [{ optionIndices: [0], expectedOptions: ['Email', 'Calendar'] }],
+            async () => true
+        )).rejects.toThrow('no longer active');
+        expect(h.write).not.toHaveBeenCalled();
+    });
+
+    it('rejects answering when a different prompt with the same choices repaints during async revalidation', async () => {
+        const h = harness();
+        h.native.state = {
+            ...h.native.state,
+            kind: 'question',
+            question: {
+                index: 1, total: 1, prompt: 'Enable desktop notifications?', multiSelect: false, selected: 1, writingIn: false, writeInText: '',
+                identity: JSON.stringify([1, 1, 'Enable desktop notifications?', false, [[1, 'Yes', false], [2, 'No', false], [3, 'Write-in...', true]]]),
+                options: [
+                    { index: 1, text: 'Yes', checked: false, writeIn: false },
+                    { index: 2, text: 'No', checked: false, writeIn: false },
+                    { index: 3, text: 'Write-in...', checked: false, writeIn: true },
+                ],
+            },
+        };
+
+        await expect(h.native.answerQuestion(
+            [{ optionIndices: [0], expectedOptions: ['Yes', 'No'] }],
+            async () => {
+                // Repaint a completely different prompt with the exact same page & options
+                // while the async transcript revalidation is in flight.
+                h.native.state = {
+                    ...h.native.state,
+                    kind: 'question',
+                    question: {
+                        index: 1, total: 1, prompt: 'Delete production database?', multiSelect: false, selected: 1, writingIn: false, writeInText: '',
+                        identity: JSON.stringify([1, 1, 'Delete production database?', false, [[1, 'Yes', false], [2, 'No', false], [3, 'Write-in...', true]]]),
+                        options: [
+                            { index: 1, text: 'Yes', checked: false, writeIn: false },
+                            { index: 2, text: 'No', checked: false, writeIn: false },
+                            { index: 3, text: 'Write-in...', checked: false, writeIn: true },
+                        ],
+                    },
+                };
+                return true;
+            }
+        )).rejects.toThrow('no longer active');
+        expect(h.write).not.toHaveBeenCalled();
+    });
+
+    it('rejects Enter when highlighted focus shifts to another option during async revalidation', async () => {
+        const h = harness();
+        const identity = JSON.stringify([1, 1, ['Pick tool?'], false, [[1, ['Email'], false], [2, ['Calendar'], false], [3, ['Write-in...'], true]]]);
+        const makeDialog = (selected: number) => ({
+            index: 1, total: 1, prompt: 'Pick tool?', promptSegments: ['Pick tool?'], multiSelect: false, selected, writingIn: false, writeInText: '',
+            identity,
+            options: [
+                { index: 1, text: 'Email', segments: ['Email'], checked: false, writeIn: false },
+                { index: 2, text: 'Calendar', segments: ['Calendar'], checked: false, writeIn: false },
+                { index: 3, text: 'Write-in...', segments: ['Write-in...'], checked: false, writeIn: true },
+            ],
+        });
+        h.native.state = { ...h.native.state, kind: 'question', question: makeDialog(1) };
+
+        let calls = 0;
+        await expect(h.native.answerQuestion(
+            [{ optionIndices: [0], expectedOptions: ['Email', 'Calendar'] }],
+            async () => {
+                calls++;
+                if (calls === 2) {
+                    // Focus shifts from row 1 (Email) to row 2 (Calendar) while revalidating before Enter.
+                    h.native.state = { ...h.native.state, kind: 'question', question: makeDialog(2) };
+                }
+                return true;
+            }
+        )).rejects.toThrow('no longer active');
+        expect(h.write).not.toHaveBeenCalled();
+    });
+
+    it('rejects multi-select submission when a checkbox changes during final async revalidation', async () => {
+        const h = harness();
+        const identity = JSON.stringify([1, 1, ['Pick tools?'], true, [[1, ['Email'], false], [2, ['Calendar'], false], [3, ['Write-in...'], true]]]);
+        const q = {
+            index: 1, total: 1, prompt: 'Pick tools?', promptSegments: ['Pick tools?'], multiSelect: true, selected: 1, writingIn: false, writeInText: '',
+            identity,
+            options: [
+                { index: 1, text: 'Email', segments: ['Email'], checked: false, writeIn: false },
+                { index: 2, text: 'Calendar', segments: ['Calendar'], checked: false, writeIn: false },
+                { index: 3, text: 'Write-in...', segments: ['Write-in...'], checked: false, writeIn: true },
+            ],
+        };
+        h.native.state = { ...h.native.state, kind: 'question', question: q };
+        h.write.mockImplementation(key => {
+            if (key === ' ') q.options[0]!.checked = !q.options[0]!.checked;
+        });
+
+        let calls = 0;
+        await expect(h.native.answerQuestion(
+            [{ optionIndices: [0], expectedOptions: ['Email', 'Calendar'] }],
+            async () => {
+                calls++;
+                // Call 1: page entry; Call 2: before Space toggle on Email;
+                // Call 3: final validation right before Enter — mutate Calendar to checked.
+                if (calls === 3) {
+                    q.options[1]!.checked = true;
+                }
+                return true;
+            }
+        )).rejects.toThrow('no longer active');
+        expect(h.write.mock.calls.map(([key]) => key)).toEqual([' ']);
+    });
+
+    it('rejects write-in answers on choice-only questions that have no Write-in row', async () => {
+        const h = harness();
+        const identity = JSON.stringify([1, 1, ['Confirm?'], false, [[1, ['Yes'], false], [2, ['No'], false]]]);
+        h.native.state = {
+            ...h.native.state,
+            kind: 'question',
+            question: {
+                index: 1, total: 1, prompt: 'Confirm?', promptSegments: ['Confirm?'], multiSelect: false, selected: 1, writingIn: false, writeInText: '',
+                identity,
+                options: [
+                    { index: 1, text: 'Yes', segments: ['Yes'], checked: false, writeIn: false },
+                    { index: 2, text: 'No', segments: ['No'], checked: false, writeIn: false },
+                ],
+            },
+        };
+
+        await expect(h.native.answerQuestion(
+            [{ optionIndices: [], expectedOptions: ['Yes', 'No'], writeIn: 'Maybe' }],
+            async () => true
+        )).rejects.toThrow('does not support write-in');
+        expect(h.write).not.toHaveBeenCalled();
+    });
+
+    it('revalidates a recovered form before navigating back to earlier questions', async () => {
+        const h = harness();
+        const page2 = {
+            index: 2, total: 2, prompt: 'Second?', promptSegments: ['Second?'], multiSelect: false, selected: 1, writingIn: false, writeInText: '',
+            identity: JSON.stringify([2, 2, ['Second?'], false, [[1, ['Yes'], false], [2, ['No'], false]]]),
+            options: [
+                { index: 1, text: 'Yes', segments: ['Yes'], checked: false, writeIn: false },
+                { index: 2, text: 'No', segments: ['No'], checked: false, writeIn: false },
+            ],
+        };
+        h.native.state = { ...h.native.state, kind: 'question', question: page2 };
+        await expect(h.native.answerQuestion(
+            [
+                { optionIndices: [0], expectedOptions: ['Alpha'] },
+                { optionIndices: [1], expectedOptions: ['Yes', 'No'] },
+            ],
+            async () => false
+        )).rejects.toThrow('no longer active');
+        expect(h.write).not.toHaveBeenCalled();
+    });
 });

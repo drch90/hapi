@@ -16,6 +16,43 @@ private func applyAgentRunTiming(_ box: BlockBox, _ timing: AgentRunTiming) {
     box.block = .toolCall(block)
 }
 
+/// A question tool call's own input can predate or omit the native form
+/// (agy learns whether free text is allowed — or the decoded native choices —
+/// only when the form arrives), so fill missing/empty `questions` from the
+/// pending request's input and backfill `allowFreeText` where omitted.
+private func withRequestFreeTextFlags(_ input: JSONValue?, _ requestInput: JSONValue?) -> JSONValue? {
+    guard let requestObj = requestInput?.objectValue,
+          let requestQuestions = requestObj["questions"]?.arrayValue,
+          !requestQuestions.isEmpty else {
+        return input
+    }
+    guard var inputObj = input?.objectValue,
+          let inputQuestions = inputObj["questions"]?.arrayValue,
+          !inputQuestions.isEmpty else {
+        if var obj = input?.objectValue {
+            obj["questions"] = .array(requestQuestions)
+            return .object(obj)
+        }
+        return requestInput
+    }
+    var changed = false
+    let merged: [JSONValue] = inputQuestions.enumerated().map { index, question in
+        guard var questionObj = question.objectValue,
+              questionObj["allowFreeText"] == nil,
+              index < requestQuestions.count,
+              let requestedObj = requestQuestions[index].objectValue,
+              let allowFreeText = requestedObj["allowFreeText"]?.boolValue else {
+            return question
+        }
+        changed = true
+        questionObj["allowFreeText"] = .bool(allowFreeText)
+        return .object(questionObj)
+    }
+    guard changed else { return input }
+    inputObj["questions"] = .array(merged)
+    return .object(inputObj)
+}
+
 // Port of web/src/chat/reducerTimeline.ts — the timeline reducer: tool
 // pairing, stream coalescing, agent-run cards, title-changed synthesis,
 // sentinel suppression.
@@ -969,7 +1006,8 @@ func reduceTimeline(_ messages: [NormalizedMessage], context: ReducerContext) ->
                         continue
                     }
 
-                    let permission = context.permissionsById[toolCall.id]?.permission
+                    let permissionEntry = context.permissionsById[toolCall.id]
+                    let permission = permissionEntry?.permission
 
                     let box = ensureToolBlock(&blocks, &toolBlocksById, id: toolCall.id, seed: ToolBlockSeed(
                         createdAt: msg.createdAt,
@@ -979,7 +1017,7 @@ func reduceTimeline(_ messages: [NormalizedMessage], context: ReducerContext) ->
                         localId: msg.localId,
                         meta: msg.meta,
                         name: toolCall.name,
-                        input: toolCall.input,
+                        input: withRequestFreeTextFlags(toolCall.input, permissionEntry?.input),
                         description: toolCall.description,
                         nativeTitle: toolCall.nativeTitle,
                         nativeKind: toolCall.nativeKind,

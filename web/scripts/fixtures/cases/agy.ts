@@ -51,10 +51,74 @@ export const agyCases: FixtureCase[] = [
         messages: [wireMessage({ id: 'agy-native-tool', seq: 1, createdAt: T0, content: { role: 'agent', content: { type: 'codex', data: {
             type: 'tool-call', callId: 'native-call-1', name: 'Bash', input: { command: 'python3 script.py' }, status: 'pending',
         } } } })],
-        agentState: {
+            agentState: {
             requests: { 'agy-permission-new': { tool: 'Bash', toolCallId: 'native-call-1', arguments: { command: 'python3 script.py' }, createdAt: T0 + 2 } },
             completedRequests: { 'agy-permission-old': { tool: 'Bash', toolCallId: 'native-call-1', arguments: { command: 'python3 script.py' },
                 createdAt: T0, completedAt: T0 + 1, status: 'canceled', decision: 'abort' } },
+        },
+    },
+    {
+        name: 'agy-acp-question-choice-only',
+        description: 'Antigravity ACP choice-only question propagates allowFreeText: false from the pending request onto the earlier tool-call card input.',
+        messages: [wireMessage({ id: 'agy-acp-question-call', seq: 1, createdAt: T0, content: { role: 'agent', content: { type: 'codex', data: {
+            type: 'tool-call',
+            callId: 'agy-q-choice-only',
+            name: 'AskUserQuestion',
+            input: {
+                questions: [{
+                    question: 'Pick a channel?',
+                    header: null,
+                    options: [{ label: 'Email', description: null }, { label: 'Calendar', description: null }],
+                    multiSelect: false,
+                }],
+            },
+            status: 'pending',
+        } } } })],
+        agentState: {
+            requests: {
+                'agy-q-choice-only': {
+                    tool: 'AskUserQuestion',
+                    toolCallId: 'agy-q-choice-only',
+                    arguments: {
+                        questions: [{
+                            question: 'Pick a channel?',
+                            header: null,
+                            options: [{ label: 'Email', description: null }, { label: 'Calendar', description: null }],
+                            multiSelect: false,
+                            allowFreeText: false,
+                        }],
+                    },
+                    createdAt: T0 + 1,
+                },
+            },
+            completedRequests: {},
+        },
+    },
+    {
+        name: 'agy-native-question-decoded-form-fallback',
+        description: 'Native Antigravity question card falls back to the pending request decoded choices when the tool-call input has an empty questions array.',
+        messages: [wireMessage({ id: 'agy-native-question-call', seq: 1, createdAt: T0, content: { role: 'agent', content: { type: 'codex', data: {
+            type: 'tool-call',
+            callId: 'agy-q-empty',
+            name: 'AskUserQuestion',
+            input: { questions: [] },
+            status: 'pending',
+        } } } })],
+        agentState: {
+            requests: {
+                'agy-question-1': {
+                    tool: 'AskUserQuestion',
+                    toolCallId: 'agy-q-empty',
+                    arguments: {
+                        questions: [
+                            { question: 'Save location?', header: null, options: [{ label: 'Auto', description: null }, { label: 'Prompt', description: null }], multiSelect: false, allowFreeText: true },
+                            { question: 'Remember?', header: null, options: [{ label: 'Yes', description: null }, { label: 'No', description: null }], multiSelect: false, allowFreeText: true },
+                        ],
+                    },
+                    createdAt: T0 + 1,
+                },
+            },
+            completedRequests: {},
         },
     },
     {

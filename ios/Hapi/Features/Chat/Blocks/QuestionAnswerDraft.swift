@@ -57,7 +57,7 @@ struct QuestionAnswerForm: Equatable {
         }
 
         var allowsCustomAnswer: Bool {
-            if case .ask(_, _, false) = self { return true }
+            if case .ask(let question, _, false) = self { return question.allowFreeText }
             return false
         }
 
@@ -142,7 +142,11 @@ struct QuestionAnswerDraft: Equatable {
     }
 
     func showsText(at index: Int, in form: QuestionAnswerForm) -> Bool {
-        !form.cursorQuestion && (form.fields[index].options.isEmpty || (expanded[index] ?? !text(at: index, in: form).isEmpty))
+        guard !form.cursorQuestion else { return false }
+        let field = form.fields[index]
+        if field.options.isEmpty { return true }
+        if !form.nestedAnswers && !field.allowsCustomAnswer { return false }
+        return expanded[index] ?? !text(at: index, in: form).isEmpty
     }
 
     func isAnswered(at index: Int, in form: QuestionAnswerForm) -> Bool {
@@ -208,8 +212,15 @@ struct QuestionOptionTitle: Equatable {
 
     init(_ original: String) {
         let suffix = " (Recommended)"
-        let stripped = original.hasSuffix(suffix)
-            ? String(original.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let prefix = "(Recommended) "
+        let stripped: String
+        if original.hasSuffix(suffix) {
+            stripped = String(original.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if original.hasPrefix(prefix) {
+            stripped = String(original.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            stripped = ""
+        }
         recommended = !stripped.isEmpty
         text = recommended ? stripped : original
     }

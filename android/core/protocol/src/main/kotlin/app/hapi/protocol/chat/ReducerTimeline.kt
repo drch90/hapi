@@ -1,5 +1,6 @@
 package app.hapi.protocol.chat
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -13,6 +14,52 @@ private data class AgentRunTiming(val turnId: String, val status: String, val na
 
 private fun applyAgentRunTiming(block: ToolCallBlock, timing: AgentRunTiming) {
     block.tool = block.tool.copy(startedAt = timing.startedAt, completedAt = timing.completedAt)
+}
+
+/**
+ * A question tool call's own input can predate or omit the native form
+ * (agy learns whether free text is allowed — or the decoded native choices —
+ * only when the form arrives), so fill missing/empty `questions` from the
+ * pending request's input and backfill `allowFreeText` where omitted.
+ */
+private fun withRequestFreeTextFlags(input: JsonElement?, requestInput: JsonElement?): JsonElement? {
+    val requestObj = asObject(requestInput) ?: return input
+    val requestQuestions = requestObj["questions"] as? JsonArray ?: return input
+    if (requestQuestions.isEmpty()) return input
+    val inputObj = asObject(input)
+    val inputQuestions = inputObj?.get("questions") as? JsonArray
+    if (inputObj == null || inputQuestions == null || inputQuestions.isEmpty()) {
+        return if (inputObj != null) {
+            buildJsonObject {
+                for ((k, v) in inputObj) put(k, v)
+                put("questions", requestQuestions)
+            }
+        } else {
+            requestObj
+        }
+    }
+    var changed = false
+    val merged = JsonArray(inputQuestions.mapIndexed { index, question ->
+        val questionObj = asObject(question)
+        val requestedObj = asObject(requestQuestions.getOrNull(index))
+        val requestedAllow = (requestedObj?.get("allowFreeText") as? JsonPrimitive)
+            ?.takeIf { !it.isString && (it.content == "true" || it.content == "false") }
+            ?.let { it.content == "true" }
+        if (questionObj == null || questionObj.containsKey("allowFreeText") || requestedAllow == null) {
+            question
+        } else {
+            changed = true
+            buildJsonObject {
+                for ((k, v) in questionObj) put(k, v)
+                put("allowFreeText", JsonPrimitive(requestedAllow))
+            }
+        }
+    })
+    if (!changed) return input
+    return buildJsonObject {
+        for ((k, v) in inputObj) put(k, v)
+        put("questions", merged)
+    }
 }
 
 class ReduceContext(
@@ -1085,7 +1132,8 @@ fun reduceTimeline(
                             continue
                         }
 
-                        val permission = context.permissionsById[c.id]?.permission
+                        val permissionEntry = context.permissionsById[c.id]
+                        val permission = permissionEntry?.permission
 
                         val block = ensureToolBlock(
                             blocks, toolBlocksById, c.id,
@@ -1097,7 +1145,7 @@ fun reduceTimeline(
                                 localId = msg.localId,
                                 meta = msg.meta,
                                 name = c.name,
-                                input = c.input,
+                                input = withRequestFreeTextFlags(c.input, permissionEntry?.input),
                                 description = c.description,
                                 nativeTitle = c.nativeTitle,
                                 nativeKind = c.nativeKind,

@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.chat.permissions
 
+import app.hapi.protocol.wire.HapiJson
 import app.hapi.protocol.wire.arrayOrNull
 import app.hapi.protocol.wire.boolOrNull
 import app.hapi.protocol.wire.objOrNull
@@ -28,6 +29,7 @@ data class AskQuestion(
     val question: String,
     val options: List<AskOption>,
     val multiSelect: Boolean,
+    val allowFreeText: Boolean = true,
 ) {
     /** The flat-answers key: stable id when present, else the index (web parity). */
     fun answerKey(index: Int, useStableIds: Boolean): String =
@@ -43,7 +45,11 @@ fun isCursorAskQuestionToolName(toolName: String): Boolean = toolName == "Cursor
  */
 fun parseAskUserQuestions(input: JsonElement?, cursorDialect: Boolean): List<AskQuestion> {
     val root = input.objOrNull ?: return emptyList()
-    val rawQuestions = root["questions"].arrayOrNull ?: return emptyList()
+    val rawQuestions = root["questions"].arrayOrNull
+        ?: root["questions"].stringOrNull?.let { raw ->
+            runCatching { HapiJson.parseToJsonElement(raw).arrayOrNull }.getOrNull()
+        }
+        ?: return emptyList()
     val requestTitle = if (cursorDialect) root["title"].stringOrNull?.trim().orEmpty() else ""
 
     val questions = mutableListOf<AskQuestion>()
@@ -63,21 +69,32 @@ fun parseAskUserQuestions(input: JsonElement?, cursorDialect: Boolean): List<Ask
         val multiSelect = if (cursorDialect) {
             obj["allowMultiple"].boolOrNull == true || obj["multiSelect"].boolOrNull == true
         } else {
-            obj["multiSelect"].boolOrNull == true
+            obj["multiSelect"].boolOrNull == true || obj["is_multi_select"].boolOrNull == true
         }
         val questionId = if (cursorDialect) {
             obj["id"].stringOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: questions.size.toString()
         } else {
             null
         }
+        val allowFreeText = if (cursorDialect) false else obj["allowFreeText"].boolOrNull != false
 
         val options = mutableListOf<AskOption>()
         for (rawOption in obj["options"].arrayOrNull ?: emptyList()) {
+            val stringOption = rawOption.stringOrNull?.trim()
+            if (stringOption != null) {
+                if (stringOption.isEmpty()) continue
+                options += AskOption(
+                    id = if (cursorDialect) stringOption else null,
+                    label = stringOption,
+                    description = null,
+                )
+                continue
+            }
             val optionObj = rawOption.objOrNull ?: continue
             val label = if (cursorDialect) {
                 optionObj["label"].stringOrNull?.trim() ?: optionObj["id"].stringOrNull?.trim().orEmpty()
             } else {
-                optionObj["label"].stringOrNull?.trim().orEmpty()
+                optionObj["label"].stringOrNull?.trim() ?: optionObj["text"].stringOrNull?.trim().orEmpty()
             }
             if (label.isEmpty()) continue
             val optionId = if (cursorDialect) {
@@ -97,6 +114,7 @@ fun parseAskUserQuestions(input: JsonElement?, cursorDialect: Boolean): List<Ask
             question = question,
             options = options,
             multiSelect = multiSelect,
+            allowFreeText = allowFreeText,
         )
     }
     return questions

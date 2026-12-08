@@ -142,6 +142,17 @@ describe('agy question form', () => {
         };
         expect(questionCardInputFromToolCall({ questions })).toEqual(expected);
         expect(questionCardInputFromToolCall({ questions: JSON.stringify(questions) })).toEqual(expected);
+        expect(questionCardInputFromToolCall({
+            questions: [{ header: 'Choice', multiSelect: false, options: [{ label: 'One', description: 'First' }, { text: 'Two' }], question: 'Pick?' }]
+        }, { allowFreeText: true })).toEqual({
+            questions: [{
+                question: 'Pick?',
+                header: 'Choice',
+                options: [{ label: 'One', description: 'First' }, { label: 'Two', description: null }],
+                multiSelect: false,
+                allowFreeText: true
+            }]
+        });
         expect(questionCardInputFromToolCall({ questions: 'not json' })).toBeNull();
         expect(questionCardInputFromToolCall(undefined)).toBeNull();
     });

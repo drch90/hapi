@@ -9,7 +9,7 @@ package app.hapi.protocol.chat
  */
 
 fun isAskUserQuestionToolName(toolName: String): Boolean =
-    toolName == "AskUserQuestion" || toolName == "ask_user_question" || toolName == "CursorAskQuestion"
+    toolName == "AskUserQuestion" || toolName == "ask_user_question" || toolName == "ask_question" || toolName == "CursorAskQuestion"
 
 fun isRequestUserInputToolName(toolName: String): Boolean =
     toolName == "request_user_input"

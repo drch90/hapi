@@ -247,3 +247,70 @@ describe('AskUserQuestionFooter header chip dedupe', () => {
         expect(screen.getByText('Which database?')).toBeVisible()
     })
 })
+
+describe('AskUserQuestionFooter Antigravity ask_question compatibility', () => {
+    it('renders and submits raw agy ask_question payloads with is_multi_select and string options', async () => {
+        const approvePermission = vi.fn().mockResolvedValue(undefined)
+        const agyTool: ChatToolCall = {
+            id: 'agy-q-1',
+            name: 'ask_question',
+            state: 'pending',
+            input: {
+                questions: [
+                    {
+                        is_multi_select: false,
+                        options: [
+                            '(Recommended) 自动保存到原视频同目录',
+                            '在扫描完成后自动打开导出窗口'
+                        ],
+                        question: '扫描完成后触发“自动导出”时，在桌面端希望如何确定保存位置？'
+                    },
+                    {
+                        is_multi_select: true,
+                        options: [
+                            '(Recommended) 记住勾选状态',
+                            '每次重启恢复为不勾选'
+                        ],
+                        question: '两个勾选框是否需要记住上次设置？'
+                    }
+                ]
+            },
+            createdAt: 1,
+            startedAt: null,
+            completedAt: null,
+            execStartedAt: null,
+            execCompletedAt: null,
+            description: null,
+            result: null,
+            permission: { id: 'agy-q-1', status: 'pending' }
+        }
+
+        render(
+            <AskUserQuestionFooter
+                api={{ approvePermission, denyPermission: vi.fn() } as unknown as ApiClient}
+                sessionId="session-agy"
+                tool={agyTool}
+                disabled={false}
+                onDone={vi.fn()}
+            />
+        )
+
+        expect(screen.getByText('扫描完成后触发“自动导出”时，在桌面端希望如何确定保存位置？')).toBeVisible()
+        fireEvent.click(screen.getByRole('radio', { name: '(Recommended) 自动保存到原视频同目录' }))
+        fireEvent.click(screen.getByRole('button', { name: 'tool.next' }))
+
+        expect(screen.getByText('两个勾选框是否需要记住上次设置？')).toBeVisible()
+        fireEvent.click(screen.getByRole('checkbox', { name: '(Recommended) 记住勾选状态' }))
+        fireEvent.click(screen.getByRole('checkbox', { name: '每次重启恢复为不勾选' }))
+        fireEvent.click(screen.getByRole('button', { name: 'tool.submit' }))
+
+        await vi.waitFor(() => {
+            expect(approvePermission).toHaveBeenCalledWith('session-agy', 'agy-q-1', {
+                answers: {
+                    '0': ['(Recommended) 自动保存到原视频同目录'],
+                    '1': ['(Recommended) 记住勾选状态', '每次重启恢复为不勾选']
+                }
+            })
+        })
+    })
+})
