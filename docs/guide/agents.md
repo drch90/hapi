@@ -444,8 +444,13 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
 
   In the default `request-review` mode, agy's native allow/deny rules
   apply first. Remaining permission requests appear in HAPI with **Allow** and
-  **Deny** actions. **Allow for session** remembers only the exact requested
-  operation for the current process; it does not write a permanent native rule.
+  **Deny** actions. **Allow for session** selects agy's matching conversation
+  rule. For MCP, it covers the same server and tool across calls with different
+  arguments. For commands, agy can offer a command prefix. If the menu has
+  no matching conversation rule, HAPI remembers the exact operation for the
+  current process. Reconnecting the HAPI client keeps the running agy process.
+  agy 1.5.29 asks again after its process restarts, even for a resumed conversation.
+  Workspace and global rules are managed in agy.
   Stop, process failure, and native withdrawal clear pending approvals.
   `always-proceed` uses `--dangerously-skip-permissions`.
 

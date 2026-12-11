@@ -8,7 +8,8 @@ type ToolCall = Extract<AgentMessage, { type: 'tool_call' }>;
  * file, search and question fields. Native Plan artifacts use write_file(Path, Content). */
 export function normalizeAgyTool(message: ToolCall): ToolCall {
     const input = message.input;
-    if (!isObject(input)) return message;
+    // Eager MCP tools own their argument names, including names like CommandLine.
+    if (message.name.startsWith('mcp_') || !isObject(input)) return message;
     if (message.name === 'ask_question' || message.name === QUESTION_TOOL_NAME || /\bask_question\b/.test(message.name)) {
         const cardInput = questionCardInputFromToolCall(input);
         if (cardInput) return { ...message, name: QUESTION_TOOL_NAME, input: cardInput };

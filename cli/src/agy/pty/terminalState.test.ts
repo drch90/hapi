@@ -77,9 +77,9 @@ describe('Antigravity native terminal state', () => {
         const state = readAgyTerminalState(screen);
         expect(state.kind).toBe('permission');
         expect(state.permission?.target).toBe('echo hello');
-        expect(permissionOption(state.permission!, true)).toBe(1);
-        expect(permissionOption(state.permission!, false)).toBe(4);
-        expect(permissionOption({ ...state.permission!, options: state.permission!.options.slice(1) }, true)).toBeNull();
+        expect(permissionOption(state.permission!, 'approved')).toBe(1);
+        expect(permissionOption(state.permission!, 'denied')).toBe(4);
+        expect(permissionOption({ ...state.permission!, options: state.permission!.options.slice(1) }, 'approved')).toBeNull();
         const identity = state.permission!.identity;
         screen.write('\x1b[6;1H  \x1b[9;1H>');
         expect(readAgyTerminalState(screen).permission?.identity).toBe(identity);
@@ -190,8 +190,8 @@ describe('Antigravity native terminal state', () => {
         const state = readAgyTerminalState(fileEdit);
         expect(state.kind).toBe('permission');
         expect(state.permission?.target).toBe('src/app.ts');
-        expect(permissionOption(state.permission!, true)).toBe(1);
-        expect(permissionOption(state.permission!, false)).toBe(4);
+        expect(permissionOption(state.permission!, 'approved')).toBe(1);
+        expect(permissionOption(state.permission!, 'denied')).toBe(4);
 
         const outside = paint([
             'Requesting permission for:',
@@ -206,8 +206,8 @@ describe('Antigravity native terminal state', () => {
         ]);
         const outsideState = readAgyTerminalState(outside);
         expect(outsideState.permission?.target).toBe('/etc/hosts');
-        expect(permissionOption(outsideState.permission!, true)).toBe(1);
-        expect(permissionOption(outsideState.permission!, false)).toBe(3);
+        expect(permissionOption(outsideState.permission!, 'approved')).toBe(1);
+        expect(permissionOption(outsideState.permission!, 'denied')).toBe(3);
 
         // Completed file confirmation menu left above a live prompt box must not mask the prompt.
         const completedFileAbovePrompt = paint([

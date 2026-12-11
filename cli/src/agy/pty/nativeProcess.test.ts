@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import * as agyQuotaCache from '@/agent/agyQuotaCache';
@@ -54,7 +54,8 @@ describe('native Antigravity input serialization', () => {
             paint([separator, '> /mcp', separator, '> /mcp  Manage MCP servers', '  ↑/↓ Navigate · enter Select · tab Complete']);
             await vi.waitFor(() => expect(write).toHaveBeenCalledWith('\r'));
             expect(write).not.toHaveBeenCalledWith('\x1b');
-            paint(['MCP Servers', '>  ✓ hapi  Tools: ping_peer, spawn_peer, list_peers, inspect_peer', footer]);
+            paint(['MCP Servers', '>  ✓ hapi  Tools: ping_peer, spawn_peer, list_peers, inspect_peer', footer,
+                '                                      Gemini · low']);
             await starting;
             expect(write.mock.calls.map(([key]) => key)).toEqual(['\x1b[200~/mcp\x1b[201~', '\r', '\x1b']);
             expect(native.state).toMatchObject({ kind: 'prompt', editor: '', busy: false });
@@ -223,7 +224,7 @@ describe('native Antigravity input serialization', () => {
         h.native.state = { ...h.native.state, kind: 'permission', permission: menu };
         h.write.mockImplementation(key => { if (key === '\x1b[B') menu.selected++; });
         const validate = vi.fn(async () => true);
-        await h.native.respond(menu, false, validate);
+        await h.native.respond(menu, 'denied', validate);
         expect(h.write.mock.calls.map(([key]) => key)).toEqual(['\x1b[B', '\x1b[B', '\r']);
         expect(validate).toHaveBeenCalledTimes(2);
     });
@@ -235,8 +236,49 @@ describe('native Antigravity input serialization', () => {
         h.native.state = { ...h.native.state, kind: 'permission', permission: menu };
         h.write.mockImplementation(key => { if (key === '\x1b[A') menu.selected--; });
         const validate = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
-        await expect(h.native.respond(menu, true, validate)).rejects.toThrow('no longer active');
+        await expect(h.native.respond(menu, 'approved', validate)).rejects.toThrow('no longer active');
         expect(h.write).toHaveBeenCalledExactlyOnceWith('\x1b[A');
+    });
+
+    it('selects the live conversation grant even when the settings rule precedes it', async () => {
+        const { native, write } = harness();
+        const target = 'hapi/inspect_peer';
+        const menu = { target, question: 'Allow calling this tool?', selected: 1, identity: 'mcp',
+            options: [
+                { index: 1, text: 'Yes, allow tool call' },
+                { index: 2, text: `Yes, and always allow tool '${target}' (Persist to settings.json)` },
+                { index: 3, text: `Yes, and always allow tool '${target}' in this conversation` },
+                { index: 4, text: 'No, deny tool call' },
+            ] };
+        native.state = { ...native.state, kind: 'permission', permission: menu };
+        write.mockImplementation(key => { if (key === '\x1b[B') menu.selected++; });
+        const validate = vi.fn(async () => true);
+        await native.respond(menu, 'approved_for_session', validate);
+        expect(write.mock.calls.map(([key]) => key)).toEqual(['\x1b[B', '\x1b[B', '\r']);
+        expect(menu.selected).toBe(3);
+        expect(validate).toHaveBeenCalledTimes(2);
+    });
+
+    it('checks only fresh native server denials for the submitted MCP conversation and step', async () => {
+        const { native, write } = harness();
+        const directory = mkdtempSync(join(tmpdir(), 'hapi-agy-denial-'));
+        try {
+            (native as unknown as { directory: string }).directory = directory;
+            const path = join(directory, 'native.log');
+            const menu = { target: 'hapi/inspect_peer', question: 'Allow calling this tool?', selected: 2, identity: 'mcp',
+                options: [{ index: 1, text: 'Yes, allow tool call' }, { index: 2, text: 'No, deny tool call' }] };
+            native.state = { ...native.state, kind: 'permission', permission: menu };
+            const prefix = 'I1211 16:10:48.171341    1463 server.go:3121] ';
+            const message = `Tool confirmation for conversation ${native.sessionId} step 2 (type=*gemini_coder_go_proto.Step_Generic approved=false)\n`;
+            writeFileSync(path, prefix + message);
+            const check = await native.respond(menu, 'denied', async () => true, 2);
+            expect(write).toHaveBeenCalledExactlyOnceWith('\r');
+            appendFileSync(path, message + prefix + message.replace('step 2', 'step 3') + prefix + message.replace('approved=false', 'approved=true')
+                + prefix + message.replace(native.sessionId!, 'another-conversation'));
+            expect(await check!()).toBe(false);
+            appendFileSync(path, prefix + message);
+            expect(await check!()).toBe(true);
+        } finally { rmSync(directory, { recursive: true, force: true }); }
     });
 
     it('waits for the structured native approval status before sending any keys', async () => {
@@ -251,7 +293,7 @@ describe('native Antigravity input serialization', () => {
             h.permissionPending.mockReturnValue(true);
         });
 
-        await h.native.respond(menu, true, async () => true);
+        await h.native.respond(menu, 'approved', async () => true);
 
         expect(wait).toHaveBeenCalledOnce();
         expect(refresh).toHaveBeenCalledTimes(3);
@@ -266,7 +308,7 @@ describe('native Antigravity input serialization', () => {
         h.native.state = { ...h.native.state, kind: 'permission', permission: menu };
         h.permissionPending.mockReturnValue(false);
 
-        const response = expect(h.native.respond(menu, true, async () => true)).rejects.toThrow('active native approval');
+        const response = expect(h.native.respond(menu, 'approved', async () => true)).rejects.toThrow('active native approval');
         await vi.advanceTimersByTimeAsync(2_000);
         await response;
 
@@ -285,7 +327,7 @@ describe('native Antigravity input serialization', () => {
             }
         });
 
-        await expect(h.native.respond(menu, true, async () => true)).rejects.toThrow('active native approval');
+        await expect(h.native.respond(menu, 'approved', async () => true)).rejects.toThrow('active native approval');
 
         expect(h.write).toHaveBeenCalledExactlyOnceWith('\x1b[A');
     });

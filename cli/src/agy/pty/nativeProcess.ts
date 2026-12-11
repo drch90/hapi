@@ -1,4 +1,4 @@
-import { mkdtemp, open, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, open, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentPtyManager } from '@/agent/AgentPtyManager';
@@ -7,10 +7,9 @@ import { createAgyQuotaRecorder } from '@/agent/agyQuotaCache';
 import { killProcessTreeByPid } from '@/utils/process';
 import { logger } from '@/ui/logger';
 import { listAgyModels } from '@/modules/common/agyModels';
-import { PEER_TOOL_NAMES } from '@/modules/common/peerTools';
 import type { AgyMode, PermissionMode } from '../types';
 import { AgyIndeterminateDeliveryError, normalizeAgyInput } from './delivery';
-import { AgyTerminalScreen, matchesWrappedSegments, readAgyTerminalState, type AgyNativeMode, type AgyTerminalPermission, type AgyTerminalQuestion, type AgyTerminalState } from './terminalState';
+import { AgyTerminalScreen, matchesWrappedSegments, MCP_CONFIRMATION_QUESTION, readAgyTerminalState, showsReadyPeerCatalog, type AgyNativeMode, type AgyTerminalPermission, type AgyTerminalQuestion, type AgyTerminalState } from './terminalState';
 import { agyStatusLine, expectedAgyModelNames, isAgyStatusReadyForInput, matchesAgyStatusModel, parseAgyNativeStatus, type AgyNativeStatus } from './nativeStatus';
 
 export type AgyQuestionAnswerPlan = {
@@ -34,6 +33,8 @@ export class AgyQuestionWriteInUnsupportedError extends Error {
 
 export class AgyPeerCatalogError extends Error {}
 
+export type AgyPermissionDecision = 'approved' | 'approved_for_session' | 'denied';
+
 export interface AgyProcess {
     readonly sessionId: string | null;
     readonly model: string | null;
@@ -46,7 +47,7 @@ export interface AgyProcess {
     setMode(mode: PermissionMode): Promise<void>;
     submit(text: string, steer: boolean, beforeSubmit: () => Promise<void>): Promise<void>;
     compact(): Promise<string>;
-    respond(menu: AgyTerminalPermission, approved: boolean, revalidate: (menu: AgyTerminalPermission) => Promise<boolean>): Promise<void>;
+    respond(menu: AgyTerminalPermission, decision: AgyPermissionDecision, revalidate: (menu: AgyTerminalPermission) => Promise<boolean>, stepIndex?: number): Promise<(() => Promise<boolean>) | void>;
     answerQuestion(answers: readonly AgyQuestionAnswerPlan[], revalidate: (dialog: AgyTerminalQuestion) => Promise<boolean>): Promise<void>;
     waitForChange(timeoutMs?: number): Promise<void>;
     close(): Promise<void>;
@@ -84,27 +85,66 @@ function envForAgy(): Record<string, string> {
     return env;
 }
 
-function showsReadyPeerCatalog(lines: string[]): boolean {
-    const title = lines.lastIndexOf('MCP Servers');
-    if (title < 0) return false;
-    const panel = lines.slice(title + 1).map(line => line.trim()).filter(Boolean);
-    if (!/^Keyboard:.*\benter Actions\s+esc Exit$/i.test(panel.at(-1) ?? '')) return false;
-    return panel.some(line => {
-        const tools = /^>?\s*✓\s+hapi\s+Tools:\s*(.+)$/.exec(line)?.[1]?.split(/,\s*/);
-        return tools && PEER_TOOL_NAMES.every(name => tools.includes(name));
-    });
-}
-
 const NON_ONCE_PERMISSION_OPTION = /always|conversation|persist|settings\.json|remote settings|workspace|project|global|pattern|tell\b|what to do|differently|auto mode/i;
 
-/** Native once-only options are selected by their labels, never by a fixed
- * menu position. Conversation/persistent pattern grants and amend/follow-up
- * choices are not equivalent. */
-export function permissionOption(menu: AgyTerminalPermission, approved: boolean): number | null {
-    const choices = menu.options.filter(option => approved
-        ? /^(?:Yes\b|Allow\b)/.test(option.text) && !NON_ONCE_PERMISSION_OPTION.test(option.text)
-        : /^(?:No\b|Cancel\b|Deny\b)/.test(option.text) && !NON_ONCE_PERMISSION_OPTION.test(option.text));
+function conversationRuleTarget(menu: AgyTerminalPermission, text: string): string | null {
+    if (menu.question === MCP_CONFIRMATION_QUESTION) {
+        return text === `Yes, and always allow tool '${menu.target}' in this conversation` ? menu.target : null;
+    }
+    if (menu.question === 'Run this command?') {
+        const prefix = /^Yes, and always allow in this conversation for commands that start with '(.+)'$/.exec(text)?.[1];
+        if (!prefix || !menu.target.startsWith(prefix)) return null;
+        return menu.target === prefix || /^\s/.test(menu.target.slice(prefix.length)) ? prefix : null;
+    }
+    if (text === `Yes, and always allow '${menu.target}' in this conversation`
+        || text === `Yes, and always allow access to '${menu.target}' in this conversation`
+        || text === `Yes, and always grant permission for '${menu.target}' in this conversation`
+        || text === `Yes, grant permission for ${menu.target} in this conversation`) return menu.target;
+    return null;
+}
+
+export function conversationPermissionOption(menu: AgyTerminalPermission): { index: number; target: string } | null {
+    let match: { index: number; target: string } | null = null;
+    for (const option of menu.options) {
+        const target = conversationRuleTarget(menu, option.text);
+        if (target === null) continue;
+        if (match || menu.options.some(other => other !== option && other.index === option.index)) return null;
+        match = { index: option.index, target };
+    }
+    return match;
+}
+
+/** Select a unique native label for the requested scope, regardless of its menu position. */
+export function permissionOption(menu: AgyTerminalPermission, decision: AgyPermissionDecision): number | null {
+    if (decision === 'approved_for_session') return conversationPermissionOption(menu)?.index ?? null;
+    const approved = decision === 'approved';
+    const choices = menu.options.filter(option => {
+        if (menu.question === MCP_CONFIRMATION_QUESTION) {
+            return option.text === (approved ? 'Yes, allow tool call' : 'No, deny tool call');
+        }
+        const prefix = approved ? /^(?:Yes|Allow)\b/ : /^(?:No|Cancel|Deny)\b/;
+        return prefix.test(option.text) && !NON_ONCE_PERMISSION_OPTION.test(option.text);
+    });
     return choices.length === 1 ? choices[0]!.index : null;
+}
+
+// A native MCP denial can race cancellation of its invocation. The step then
+// keeps CANCELED but loses its structured decision. Read only a fresh server
+// acknowledgement from this process for the exact conversation and step.
+async function watchMcpDenial(logPath: string, conversationId: string, stepIndex: number) {
+    const before = await stat(logPath);
+    const expected = `Tool confirmation for conversation ${conversationId} step ${stepIndex} (type=*gemini_coder_go_proto.Step_Generic approved=false)`;
+    return async () => {
+        const file = await open(logPath, 'r');
+        try {
+            const after = await file.stat();
+            if (before.dev !== after.dev || before.ino !== after.ino || after.size <= before.size) return false;
+            const buffer = Buffer.alloc(Math.min(after.size - before.size, 64 * 1024));
+            const { bytesRead } = await file.read(buffer, 0, buffer.length, before.size);
+            return buffer.toString('utf8', 0, bytesRead).split('\n').slice(0, -1).some(line =>
+                /^I\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ server\.go:\d+\] (.+)$/.exec(line)?.[1] === expected);
+        } finally { await file.close(); }
+    };
 }
 
 /** A single owned native terminal. All application keystrokes are serialized;
@@ -403,10 +443,10 @@ export class NativeAgyProcess implements AgyProcess {
         });
     }
 
-    respond(menu: AgyTerminalPermission, approved: boolean, revalidate: (menu: AgyTerminalPermission) => Promise<boolean>): Promise<void> {
+    respond(menu: AgyTerminalPermission, decision: AgyPermissionDecision, revalidate: (menu: AgyTerminalPermission) => Promise<boolean>, stepIndex?: number) {
         return this.exclusive(async () => {
-            const option = permissionOption(menu, approved);
-            if (option === null) throw new Error('Antigravity has no recognized one-time decision for this request');
+            const option = permissionOption(menu, decision);
+            if (option === null) throw new Error('Antigravity has no matching approval choice for this request');
             const liveMenu = () => this.state.kind === 'permission' && this.state.permission?.identity === menu.identity
                 ? this.state.permission
                 : null;
@@ -433,9 +473,13 @@ export class NativeAgyProcess implements AgyProcess {
                 await this.until(() => !liveMenu() || this.state.permission?.selected !== selected, 2_000,
                     'Antigravity did not confirm the approval selection');
             }
+            const checkDenial = decision === 'denied' && menu.question === MCP_CONFIRMATION_QUESTION && this.directory && this.sessionId && stepIndex !== undefined
+                ? await watchMcpDenial(join(this.directory, 'native.log'), this.sessionId, stepIndex).catch(() => undefined)
+                : undefined;
             await confirm(0);
             if (this.state.permission?.selected !== option) throw new Error('Antigravity approval menu changed');
             this.write('\r');
+            return checkDenial;
         });
     }
 

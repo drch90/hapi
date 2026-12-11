@@ -6,14 +6,14 @@ import { isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { QUESTION_TOOL_NAME } from '../agyQuestion';
 import { normalizeAgyTool } from '../messages';
 import type { AgyNativeQuestion, AgyNativeQuestionDecision, AgyNativeStep, AgyTranscriptSource } from './transcript';
-import type { AgyProcess, AgyQuestionAnswerPlan } from './nativeProcess';
-import { AgyQuestionWriteInUnsupportedError, permissionOption } from './nativeProcess';
-import { matchesWrappedSegments, type AgyTerminalPermission, type AgyTerminalQuestion } from './terminalState';
+import type { AgyPermissionDecision, AgyProcess, AgyQuestionAnswerPlan } from './nativeProcess';
+import { AgyQuestionWriteInUnsupportedError, conversationPermissionOption, permissionOption } from './nativeProcess';
+import { matchesWrappedSegments, MCP_CONFIRMATION_QUESTION, type AgyTerminalPermission, type AgyTerminalQuestion } from './terminalState';
 
 type Response = {
     id: string;
     approved: boolean;
-    decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort';
+    decision?: AgyPermissionDecision | 'abort';
     reason?: string;
     answers?: Record<string, unknown>;
 };
@@ -22,7 +22,20 @@ type QuestionEntry = { kind: 'question'; step: AgyNativeStep; questions: AgyNati
 type Request = PermissionEntry | QuestionEntry;
 
 function signature(step: AgyNativeStep): string {
-    return JSON.stringify([step.index, step.tool?.id, step.tool?.name, step.tool?.input, step.permission]);
+    return JSON.stringify([step.index, step.tool?.id, step.tool?.name, step.tool?.input, step.permission, step.decision?.ordinal]);
+}
+
+function confirmsConversationGrant(request: PermissionEntry, target: string, receipt: NonNullable<AgyNativeStep['decision']>): boolean {
+    // agy can record PERMISSION_SCOPE_CONVERSATION (2), or omit the scope
+    // and return persist_grants.allow for the selected conversation option.
+    const scope = receipt.scope ?? 0;
+    if (scope !== 0 && scope !== 2) return false;
+    const rules = receipt.allowRules ?? [];
+    if (!rules.length) return scope === 2;
+    const resource = request.step.permission!;
+    // File preview paths can be workspace-relative while native rules are absolute.
+    return rules.includes(`${resource.action}(${target})`)
+        || (isFileConfirmationMenu(request.menu) && rules.includes(`${resource.action}(${resource.target})`));
 }
 
 function presentation(step: AgyNativeStep) {
@@ -48,6 +61,9 @@ function isCommandConfirmationMenu(menu: AgyTerminalPermission): boolean {
 function matchesActionKind(step: AgyNativeStep, menu: AgyTerminalPermission): boolean {
     const action = step.permission?.action ?? '';
     const toolName = step.tool?.name ?? '';
+    if (menu.question === MCP_CONFIRMATION_QUESTION || action === 'mcp') {
+        return menu.question === MCP_CONFIRMATION_QUESTION && action === 'mcp';
+    }
     if (isFileConfirmationMenu(menu)) {
         return action !== 'command' && toolName !== 'run_command';
     }
@@ -250,7 +266,9 @@ export class AgyPtyPermissionHandler extends BasePermissionHandler<Response, voi
 
     get pending(): boolean { return this.requests.size > 0 || this.responding.size > 0; }
 
-    private grantKey(step: AgyNativeStep): string { return JSON.stringify([step.tool!.name, step.tool!.input]); }
+    private grantKey(step: AgyNativeStep): string {
+        return JSON.stringify([step.tool!.name, step.tool!.input, step.permission!.action, step.permission!.target]);
+    }
 
     sync(steps: Iterable<AgyNativeStep>, fromIndex?: number): void {
         if (this.closed) return;
@@ -314,7 +332,7 @@ export class AgyPtyPermissionHandler extends BasePermissionHandler<Response, voi
         if (this.process.state.kind !== 'permission' || !menu) return;
         const matching = waiting.filter(step => step.permission?.kind === 'permission'
             && matchesPermissionTarget(step, menu, this.cwd));
-        if (matching.length !== 1 || permissionOption(menu, true) === null || permissionOption(menu, false) === null) return;
+        if (matching.length !== 1 || permissionOption(menu, 'approved') === null || permissionOption(menu, 'denied') === null) return;
         const step = matching[0]!;
         if ([...this.requests.values()].some(request => request.signature === signature(step))) return;
         // A resumed native tool can reuse its call ID. A fresh reply ID prevents
@@ -324,7 +342,8 @@ export class AgyPtyPermissionHandler extends BasePermissionHandler<Response, voi
         this.requests.set(id, request);
         const tool = presentation(step);
         this.addPendingRequest(id, tool.name, tool.input, { resolve: () => {}, reject: () => {} }, step.tool!.id);
-        if (this.sessionApprovals.has(this.grantKey(step))) {
+        // A remembered one-time choice must never select a newly offered broader native rule.
+        if (this.sessionApprovals.has(this.grantKey(step)) && permissionOption(menu, 'approved_for_session') === null) {
             this.pendingRequests.delete(id);
             void this.handlePermissionResponse({ id, approved: true, decision: 'approved_for_session' },
                 { toolName: tool.name, input: tool.input, resolve: () => {}, reject: () => {} })
@@ -424,7 +443,10 @@ export class AgyPtyPermissionHandler extends BasePermissionHandler<Response, voi
                 throw new Error('Antigravity did not confirm this question answer');
             }
             const approved = decision === 'approved' || decision === 'approved_for_session';
-            await this.process.respond(request.menu, approved, liveMenu => this.current(request, { menu: liveMenu }));
+            const conversationOption = decision === 'approved_for_session' ? conversationPermissionOption(request.menu) : null;
+            const nativeDecision = decision === 'approved_for_session' && !conversationOption
+                ? 'approved' : decision;
+            const checkDenial = await this.process.respond(request.menu, nativeDecision, liveMenu => this.current(request, { menu: liveMenu }), request.step.index);
             // A key write is not a recorded native approval. Confirm it once;
             // an uncertain decision is never sent again automatically.
             const deadline = Date.now() + 5_000;
@@ -432,10 +454,16 @@ export class AgyPtyPermissionHandler extends BasePermissionHandler<Response, voi
                 const steps = await this.transcript.read(request.step.index);
                 const step = steps.find(candidate => candidate.index === request.step.index);
                 if (!step || step.tool?.id !== request.step.tool?.id) break;
-                if (step.decision) {
+                if (step.decision && step.decision.ordinal > (request.step.decision?.ordinal ?? 0)) {
                     if (step.decision.approved !== approved) break;
-                    if (decision === 'approved_for_session') this.sessionApprovals.add(this.grantKey(request.step));
+                    if (conversationOption && !confirmsConversationGrant(request, conversationOption.target, step.decision)) {
+                        return { status: 'approved', decision: 'approved', reason: 'Antigravity approved this call without confirming a conversation grant' };
+                    }
+                    if (decision === 'approved_for_session' && !conversationOption) this.sessionApprovals.add(this.grantKey(request.step));
                     return { status: approved ? 'approved' : 'denied', decision, reason: response.reason };
+                }
+                if (!approved && step.status === 6 && checkDenial && await checkDenial().catch(() => false)) {
+                    return { status: 'denied', decision: 'denied', reason: response.reason };
                 }
                 await this.process.waitForChange();
             }

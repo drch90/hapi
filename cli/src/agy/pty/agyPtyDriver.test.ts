@@ -5,7 +5,7 @@ import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import type { AgentState } from '@/api/types';
 import type { AgyMode } from '../types';
-import { AgyPeerCatalogError, type AgyProcess } from './nativeProcess';
+import { AgyPeerCatalogError, type AgyPermissionDecision, type AgyProcess } from './nativeProcess';
 import type { AgyNativeStep } from './transcript';
 import type { AgyTerminalState } from './terminalState';
 import { AgyIndeterminateDeliveryError } from './delivery';
@@ -51,7 +51,7 @@ class FakeProcess implements AgyProcess {
         this.sessionId ??= ID;
         this.state = { ...this.state, busy: true, editor: '' };
     });
-    readonly respond = vi.fn(async (_menu: unknown, _approved: boolean, verify: () => Promise<boolean>) => {
+    readonly respond = vi.fn(async (_menu: unknown, _decision: AgyPermissionDecision, verify: () => Promise<boolean>) => {
         if (!await verify()) throw new Error('Stale approval');
     });
     readonly answerQuestion = vi.fn(async (_answers: unknown, verify: () => Promise<boolean>) => {

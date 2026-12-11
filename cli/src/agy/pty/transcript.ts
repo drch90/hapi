@@ -135,7 +135,7 @@ export type AgyNativeStep = {
     tool?: { id: string; name: string; input: unknown; summary: string; output: string };
     questions?: AgyNativeQuestion[];
     permission?: AgyNativePermission;
-    decision?: { approved: boolean; target: string };
+    decision?: { ordinal: number; approved: boolean; target: string; scope?: number; allowRules?: string[] };
     questionDecision?: AgyNativeQuestionDecision;
     error: string;
 };
@@ -197,7 +197,8 @@ export function decodeAgyStep(row: AgyNativeRow): AgyNativeStep {
         ? requestedQuestions
         : decodeAskQuestionEntries(step.message(154).messages(1));
     const completedResponses = step.messages(147).map(value => value.message(2));
-    const decision = completedResponses.find(value => value.bytes(21))?.message(21);
+    const permissionResponses = completedResponses.filter(value => value.bytes(21));
+    const decision = permissionResponses.at(-1)?.message(21);
     const questionInteraction = completedResponses.find(value => value.bytes(22))?.message(22);
     let input: unknown = tool.text(3);
     if (typeof input === 'string' && input) {
@@ -252,7 +253,10 @@ export function decodeAgyStep(row: AgyNativeRow): AgyNativeStep {
         } } : {}),
         ...(stepQuestions.length > 0 ? { questions: stepQuestions } : {}),
         ...(permission ? { permission } : {}),
-        ...(decision ? { decision: { approved: decision.number(1) === 1, target: decision.text(6) } } : {}),
+        ...(decision ? { decision: {
+            ordinal: permissionResponses.length, approved: decision.number(1) === 1, target: decision.text(6),
+            scope: decision.number(2), allowRules: decision.message(4).texts(1),
+        } } : {}),
         ...(questionDecision ? { questionDecision } : {}),
         error: errorText,
     };

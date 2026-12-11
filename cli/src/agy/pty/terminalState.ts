@@ -1,3 +1,5 @@
+import { PEER_TOOL_NAMES } from '@/modules/common/peerTools';
+
 /** A bounded VT screen for agy's native TUI. Decisions use the current screen,
  * not text that a previous paint left in the output stream. */
 export class AgyTerminalScreen {
@@ -441,6 +443,8 @@ export type AgyTerminalQuestion = {
     identity: string;
 };
 
+export const MCP_CONFIRMATION_QUESTION = 'Allow calling this tool?';
+
 const FILE_CONFIRMATION_QUESTIONS = new Set([
     'Accept this file edit?',
     'Allow creation of this file?',
@@ -504,6 +508,18 @@ export function matchesWrappedSegments(expected: string, segments: readonly stri
 type LocatedPermission = { permission: AgyTerminalPermission; startLine: number };
 type LocatedQuestion = { question: AgyTerminalQuestion; startLine: number };
 
+export function showsReadyPeerCatalog(lines: string[]): boolean {
+    const title = lines.lastIndexOf('MCP Servers');
+    if (title < 0) return false;
+    const panel = lines.slice(title + 1);
+    const nav = panel.findIndex(line => /^Keyboard:.*\benter Actions\s+esc Exit$/i.test(line.trim()));
+    if (nav < 0 || !isTrailingDialogFooter(panel.slice(nav + 1))) return false;
+    return panel.slice(0, nav).some(line => {
+        const tools = /^>?\s*✓\s+hapi\s+Tools:\s*(.+)$/.exec(line.trim())?.[1]?.split(/,\s*/);
+        return tools && PEER_TOOL_NAMES.every(name => tools.includes(name));
+    });
+}
+
 function isTrailingDialogFooter(lines: string[]): boolean {
     if (hasPromptBox(lines)) return false;
     const nonBlank = lines.map(line => line.trimEnd()).filter(line => line.trim().length > 0 && !/^─{10,}\s*$/.test(line));
@@ -554,6 +570,19 @@ function parsePermissionBlock(
 
 function readPermission(lines: string[]): LocatedPermission | undefined {
     const candidates: LocatedPermission[] = [];
+
+    // Native MCP approvals show the server/tool directly under a ruled "MCP" title.
+    const mcp = lines.lastIndexOf('MCP');
+    if (mcp >= 0) {
+        const first = lines.findIndex((line, index) => index > mcp && /^\s*>?\s*1\. /.test(line));
+        if (first >= 0) {
+            const header = lines.slice(mcp + 1, first).filter(line => line.trim());
+            if (header.length === 3 && /^─{10,}\s*$/.test(header[0]!) && header[2] === MCP_CONFIRMATION_QUESTION) {
+                const parsed = parsePermissionBlock(lines, mcp, header[1]!, MCP_CONFIRMATION_QUESTION, first);
+                if (parsed) candidates.push(parsed);
+            }
+        }
+    }
 
     let start = lines.length - 1;
     while (start >= 0 && !/^\s*Requesting permission for:\s*$/.test(lines[start]!)) start--;

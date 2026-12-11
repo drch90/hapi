@@ -105,6 +105,13 @@ describe('native Antigravity trajectory', () => {
         expect(step.permission).toBeUndefined();
     });
 
+    it('returns the latest permission receipt with the conversation rule recorded by agy', () => {
+        const step = decode(number(4, 3),
+            message(147, message(2, message(21, number(1, 1), number(2, 1)))),
+            message(147, message(2, message(21, number(1, 1), message(4, string(1, 'mcp(hapi/inspect_peer)'))))));
+        expect(step.decision).toEqual({ ordinal: 2, approved: true, target: '', scope: undefined, allowRules: ['mcp(hapi/inspect_peer)'] });
+    });
+
     it('does not infer tool success from a result container while it is running', () => {
         const step = decode(number(4, 2), message(140, message(2, message(3, string(1, 'render-only')))));
         expect(step.terminal).toBe(false);

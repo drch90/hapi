@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import type { AgentState } from '@/api/types';
 import { AgyPtyPermissionHandler } from './permissionHandler';
-import type { AgyProcess } from './nativeProcess';
-import { AgyQuestionWriteInUnsupportedError } from './nativeProcess';
+import type { AgyPermissionDecision, AgyProcess } from './nativeProcess';
+import { AgyQuestionWriteInUnsupportedError, permissionOption } from './nativeProcess';
 import type { AgyNativeStep } from './transcript';
 import { AgyTerminalScreen, readAgyTerminalState } from './terminalState';
 
@@ -27,9 +27,10 @@ function harness(cwd = '/workspace') {
                 { index: 3, text: 'Yes, always allow (Persist to settings.json)' }, { index: 4, text: 'No, cancel' }] } },
         failure: null,
         waitForChange: async () => {},
-        respond: vi.fn(async (menu, approved, validate) => {
+        respond: vi.fn(async (menu, choice: AgyPermissionDecision, validate): ReturnType<AgyProcess['respond']> => {
             if (!await validate(menu)) throw new Error('Request changed');
-            steps[0] = { ...steps[0]!, status: 2, permission: undefined, decision: { approved, target: '' } };
+            steps[0] = { ...steps[0]!, status: 2, permission: undefined,
+                decision: { ordinal: 1, approved: choice !== 'denied', target: '', scope: choice === 'approved_for_session' ? 2 : 1 } };
         }),
         answerQuestion: vi.fn(async (answers, validate) => {
             if (!await validate()) throw new Error('Question changed');
@@ -69,6 +70,166 @@ function harness(cwd = '/workspace') {
 }
 
 describe('native Antigravity approval bridge', () => {
+    const peerTarget = 'hapi/inspect_peer';
+    const peerDialog = [
+        'MCP', '─'.repeat(80), '', peerTarget, '', 'Allow calling this tool?',
+        '> 1. Yes, allow tool call',
+        `  2. Yes, and always allow tool '${peerTarget}' in this conversation`,
+        `  3. Yes, and always allow tool '${peerTarget}' (Persist to settings.json)`,
+        '  4. No, deny tool call',
+        `  5. No, and always deny tool '${peerTarget}' in this conversation`,
+        `  6. No, and always deny tool '${peerTarget}' (Persist to settings.json)`,
+        '  ↑/↓ Navigate · tab Amend', 'esc to cancel                   Gemini · low',
+    ];
+
+    function readPeerMenu(lines = peerDialog) {
+        const screen = new AgyTerminalScreen();
+        screen.write(lines.join('\r\n'));
+        return readAgyTerminalState(screen).permission;
+    }
+
+    function peerStep(name: string, input: unknown): AgyNativeStep {
+        const step = request('peer-call');
+        return {
+            ...step,
+            tool: { ...step.tool!, name, input },
+            permission: { ...step.permission!, action: 'mcp', target: peerTarget },
+        };
+    }
+
+    it.each([
+        { name: 'mcp_hapi_inspect_peer', input: { sessionIdPrefix: 'peer' }, approved: true },
+        { name: 'call_mcp_tool', input: { ServerName: 'hapi', ToolName: 'inspect_peer', Arguments: { sessionIdPrefix: 'peer' } }, approved: false },
+    ])('waits for a decision on the native MCP panel for $name', async ({ name, input, approved }) => {
+        const h = harness();
+        const menu = readPeerMenu()!;
+        expect(menu.target).toBe(peerTarget);
+        expect(permissionOption(menu, 'approved')).toBe(1);
+        expect(permissionOption(menu, 'denied')).toBe(4);
+        h.native.state.permission = menu;
+        h.setStep(peerStep(name, input));
+        h.sync();
+        expect(h.pending('peer-call')).toMatchObject({ tool: name, arguments: input });
+        expect(h.native.respond).not.toHaveBeenCalled();
+        await h.answer(approved);
+        expect(h.native.respond).toHaveBeenCalledExactlyOnceWith(menu, approved ? 'approved' : 'denied', expect.any(Function), h.current().index);
+        expect(h.completed('peer-call')?.status).toBe(approved ? 'approved' : 'denied');
+    });
+
+    it.each([true, false])('records an MCP denial on a canceled step only with a fresh native denial (acknowledged=%s)', async acknowledged => {
+        const h = harness();
+        const step = peerStep('call_mcp_tool', {});
+        h.setStep(step);
+        h.native.state.permission = readPeerMenu()!;
+        h.sync();
+        h.native.respond.mockImplementationOnce(async () => {
+            h.setStep({ ...step, terminal: true, failed: true, status: 6, permission: undefined });
+            return async () => {
+                h.setStep(request('next'));
+                return acknowledged;
+            };
+        });
+        await h.answer(false);
+        expect(h.completed('peer-call')?.status).toBe(acknowledged ? 'denied' : 'canceled');
+        expect(h.native.respond).toHaveBeenCalledOnce();
+    });
+
+    it('preserves the MCP tool identity and scopes explicit session grants to its server/tool pair', async () => {
+        const h = harness();
+        const name = 'mcp_one_two_three';
+        const input = { CommandLine: 'example' };
+        const show = (id: string, target: string) => {
+            const step = peerStep(name, input);
+            h.setStep({ ...step, tool: { ...step.tool!, id }, permission: { ...step.permission!, target } });
+            h.native.state.permission = readPeerMenu(peerDialog.map(line => line.replace(peerTarget, target)))!;
+            h.sync();
+        };
+        show('first', 'one_two/three');
+        expect(h.pending('first')).toMatchObject({ tool: name, arguments: input });
+        await h.answer(true, 'approved_for_session');
+        expect(h.native.respond.mock.calls[0]![1]).toBe('approved_for_session');
+        expect(h.completed('first')?.decision).toBe('approved_for_session');
+        show('second', 'one/two_three');
+        expect(h.pending('second')).toBeDefined();
+        expect(h.native.respond).toHaveBeenCalledOnce();
+    });
+
+    it('uses the unique conversation option for the exact MCP resource regardless of menu order', () => {
+        const menu = readPeerMenu()!;
+        const label = `Yes, and always allow tool '${peerTarget}' in this conversation`;
+        const options = [
+            { index: 1, text: `Yes, and always allow tool '${peerTarget}' (Persist to settings.json)` },
+            { index: 2, text: "Yes, and always allow tool 'hapi/*' in this conversation" },
+            { index: 3, text: 'Yes, allow tool call' },
+            { index: 4, text: 'No, deny tool call' },
+        ];
+        expect(permissionOption({ ...menu, options }, 'approved_for_session')).toBeNull();
+        options.push({ index: 5, text: label });
+        expect(permissionOption({ ...menu, options }, 'approved_for_session')).toBe(5);
+        expect(permissionOption({ ...menu, options: [...options, { index: 5, text: 'Yes, always allow (Persist to settings.json)' }] }, 'approved_for_session')).toBeNull();
+        options.push({ index: 6, text: label });
+        expect(permissionOption({ ...menu, options }, 'approved_for_session')).toBeNull();
+    });
+
+    it.each([
+        { scope: undefined, rules: ['mcp(hapi/inspect_peer)'], result: 'approved_for_session' },
+        { scope: undefined, rules: ['mcp(hapi/ping_peer)'], result: 'approved' },
+        { scope: 2, rules: ['mcp(hapi/ping_peer)'], result: 'approved' },
+        { scope: 4, rules: ['mcp(hapi/inspect_peer)'], result: 'approved' },
+        { scope: undefined, rules: [], result: 'approved' },
+    ])('reports the scope of the new approval receipt (scope=$scope, rules=$rules)', async ({ scope, rules, result }) => {
+        const h = harness();
+        const oldReceipt = { ordinal: 1, approved: true, target: '', scope: 2 };
+        const step = { ...peerStep('mcp_hapi_inspect_peer', {}), decision: oldReceipt };
+        h.native.state.permission = readPeerMenu()!;
+        h.setStep(step);
+        h.sync();
+        h.native.respond.mockImplementationOnce(async () => {});
+        h.native.waitForChange = async () => {
+            h.setStep({ ...step, status: 3, permission: undefined,
+                decision: { ordinal: 2, approved: true, target: '', scope, allowRules: rules } });
+        };
+        await h.answer(true, 'approved_for_session');
+        expect(h.completed('peer-call')?.decision).toBe(result);
+        // If agy ever asks again, HAPI must honor the live prompt.
+        h.setStep(step);
+        h.sync();
+        expect(h.pending('peer-call')).toBeDefined();
+        expect(h.native.respond).toHaveBeenCalledOnce();
+    });
+
+    it('requires the live MCP panel, a unique matching MCP request and both one-time choices', async () => {
+        const h = harness();
+        const menu = readPeerMenu()!;
+        const step = peerStep('mcp_hapi_inspect_peer', {});
+        const other = { ...step, index: step.index + 1, tool: { ...step.tool!, id: 'other-call' } };
+        expect(readPeerMenu(peerDialog.slice(1))).toBeUndefined();
+        expect(readPeerMenu([...peerDialog, '─'.repeat(80), '>', '─'.repeat(80), '? for shortcuts'])).toBeUndefined();
+        h.native.state.permission = menu;
+        for (const permission of [{ ...step.permission!, target: 'other/inspect_peer' }, { ...step.permission!, action: 'command' }]) {
+            h.setStep({ ...step, permission });
+            h.sync();
+            expect(h.handler.pending).toBe(false);
+        }
+        for (const once of ['Yes, allow tool call', 'No, deny tool call']) {
+            h.native.state.permission = { ...menu, options: menu.options.filter(option => option.text !== once) };
+            h.setStep(step);
+            h.sync();
+            expect(h.handler.pending).toBe(false);
+        }
+        h.native.state.permission = menu;
+        h.setSteps([step, other]);
+        h.sync();
+        expect(h.handler.pending).toBe(false);
+        h.setStep(step);
+        h.sync();
+        expect(h.pending('peer-call')).toBeDefined();
+        h.setSteps([step, other]);
+        await h.answer(true);
+        expect(h.native.respond).not.toHaveBeenCalled();
+        expect(h.completed('peer-call')?.status).toBe('canceled');
+    });
+
     it('shows a real native pending tool and waits for the HAPI answer', async () => {
         const h = harness(); h.sync();
         expect(h.pending('call-1')).toMatchObject({ tool: 'Bash', arguments: { command: 'echo ok' }, toolCallId: 'call-1' });
@@ -76,19 +237,20 @@ describe('native Antigravity approval bridge', () => {
         expect(h.native.respond).not.toHaveBeenCalled();
         await h.answer(true);
         expect(h.native.respond).toHaveBeenCalledOnce();
-        expect(h.native.respond.mock.calls[0]![1]).toBe(true);
+        expect(h.native.respond.mock.calls[0]![1]).toBe('approved');
         expect(h.pending('call-1')).toBeUndefined();
         expect(h.completed('call-1')).toMatchObject({ status: 'approved', decision: 'approved' });
     });
 
     it('sends one native rejection and does not upgrade a denial to approval', async () => {
         const h = harness(); h.sync(); await h.answer(false);
-        expect(h.native.respond.mock.calls[0]![1]).toBe(false);
+        expect(h.native.respond.mock.calls[0]![1]).toBe('denied');
         expect(h.completed('call-1')).toMatchObject({ status: 'denied' });
     });
 
-    it('keeps session grants in memory for the exact native input only', async () => {
+    it('remembers only the exact operation when agy offers no matching conversation rule', async () => {
         const h = harness(); h.sync(); await h.answer(true, 'approved_for_session');
+        expect(h.native.respond.mock.calls[0]![1]).toBe('approved');
         h.setStep(request('call-2')); h.sync();
         await vi.waitFor(() => expect(h.completed('call-2')?.status).toBe('approved'));
         expect(h.native.respond).toHaveBeenCalledTimes(2);
@@ -98,6 +260,22 @@ describe('native Antigravity approval bridge', () => {
         expect(h.pending('call-3')).toBeDefined();
         expect(h.native.respond).toHaveBeenCalledTimes(2);
         h.handler.close();
+    });
+
+    it('requires a new user choice before upgrading an exact fallback grant to a command-prefix rule', async () => {
+        const h = harness();
+        h.sync();
+        await h.answer(true, 'approved_for_session');
+        const menu = h.native.state.permission;
+        menu.options[1]!.text = "Yes, and always allow in this conversation for commands that start with 'echo'";
+        h.setStep(request('call-2'));
+        h.sync();
+        expect(h.pending('call-2')).toBeDefined();
+        expect(h.native.respond).toHaveBeenCalledOnce();
+        await h.answer(true, 'approved_for_session');
+        expect(h.native.respond.mock.calls[1]![1]).toBe('approved_for_session');
+        expect(h.completed('call-2')?.decision).toBe('approved_for_session');
+        expect(permissionOption({ ...menu, target: 'echoes ok' }, 'approved_for_session')).toBeNull();
     });
 
     it('ignores duplicate answers and answers to a withdrawn request', async () => {
@@ -326,9 +504,9 @@ describe('native Antigravity approval bridge', () => {
         h.handler.sync([turn2Step], 10);
         expect(h.pending('call-turn2')).toBeDefined();
         const turn2ReplyId = Object.entries(h.state().requests ?? {}).find(([, req]) => req.toolCallId === 'call-turn2')![0];
-        h.native.respond.mockImplementationOnce(async (menu, approved, validate) => {
+        h.native.respond.mockImplementationOnce(async (menu, choice, validate) => {
             expect(await validate(menu)).toBe(true);
-            h.setSteps([earlierDaemon, { ...turn2Step, status: 2, permission: undefined, decision: { approved, target: '' } }]);
+            h.setSteps([earlierDaemon, { ...turn2Step, status: 2, permission: undefined, decision: { ordinal: 1, approved: choice !== 'denied', target: '' } }]);
         });
         await h.reply(turn2ReplyId);
         expect(h.completed('call-turn2')?.status).toBe('approved');
