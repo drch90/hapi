@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import * as agyQuotaCache from '@/agent/agyQuotaCache';
 import { AgentPtyManager } from '@/agent/AgentPtyManager';
 import { NativeAgyProcess } from './nativeProcess';
@@ -24,6 +24,43 @@ function harness() {
 }
 
 describe('native Antigravity input serialization', () => {
+    it.each([null, '42c2e6b6-efca-4b44-85bb-746e6ef993ad'])('waits for the native peer catalog before accepting input (resume=%s)', async id => {
+        const native = new NativeAgyProcess('/tmp', { permissionMode: 'request-review' }, id, '/tmp/peer-workspace');
+        const separator = '─'.repeat(60);
+        const prompt = [separator, '>', separator, '? for shortcuts  Gemini'];
+        const footer = 'Keyboard: ↑/↓ Navigate  enter Actions  esc Exit';
+        let paint!: (lines: string[]) => void;
+        vi.spyOn(AgentPtyManager.prototype, 'isRunning', 'get').mockReturnValue(true);
+        vi.spyOn(AgentPtyManager.prototype, 'spawn').mockImplementation(opts => {
+            const args = opts.args!;
+            const dir = dirname(args[args.indexOf('--log-file') + 1]!);
+            writeFileSync(join(dir, 'status.json'), JSON.stringify({ agent_state: 'idle', conversation_id: id ?? '' }));
+            paint = lines => opts.onData('\x1b[2J\x1b[H' + lines.join('\r\n'));
+            paint(prompt);
+        });
+        const write = vi.spyOn(AgentPtyManager.prototype, 'write').mockImplementation(key => {
+            if (key === '\x1b[200~/mcp\x1b[201~') {
+                paint(['> /mcp  Manage MCP servers', separator, '> /mcp', separator, '> /other  Unrelated command', '  ↑/↓ Navigate · enter Select · tab Complete']);
+            } else if (key === '\r') {
+                paint(['MCP Servers', '>  ✓ hapi  Tools: inspect_peer', footer]);
+            } else if (key === '\x1b') {
+                paint(prompt);
+            }
+        });
+        try {
+            const starting = native.start();
+            await vi.waitFor(() => expect(write).toHaveBeenCalledWith('\x1b[200~/mcp\x1b[201~'));
+            expect(write).not.toHaveBeenCalledWith('\r');
+            paint([separator, '> /mcp', separator, '> /mcp  Manage MCP servers', '  ↑/↓ Navigate · enter Select · tab Complete']);
+            await vi.waitFor(() => expect(write).toHaveBeenCalledWith('\r'));
+            expect(write).not.toHaveBeenCalledWith('\x1b');
+            paint(['MCP Servers', '>  ✓ hapi  Tools: ping_peer, spawn_peer, list_peers, inspect_peer', footer]);
+            await starting;
+            expect(write.mock.calls.map(([key]) => key)).toEqual(['\x1b[200~/mcp\x1b[201~', '\r', '\x1b']);
+            expect(native.state).toMatchObject({ kind: 'prompt', editor: '', busy: false });
+        } finally { await native.close(); }
+    });
+
     it('publishes quotas only for a new status file observation, using its actual modification time', async () => {
         const directory = mkdtempSync(join(tmpdir(), 'hapi-agy-status-'));
         try {

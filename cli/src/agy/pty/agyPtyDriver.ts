@@ -12,7 +12,7 @@ import { AgySteering, type AgySteerTarget } from '../steering';
 import { QUESTION_TOOL_NAME } from '../agyQuestion';
 import { normalizeAgyTool } from '../messages';
 import { AgyIndeterminateDeliveryError, normalizeAgyInput } from './delivery';
-import { createAgyProcess, type AgyProcess } from './nativeProcess';
+import { AgyPeerCatalogError, createAgyProcess, type AgyProcess } from './nativeProcess';
 import { AgyTranscript, AgyTranscriptCursor, matchesAgyReceipt, type AgyNativeStep, type AgyTranscriptSource } from './transcript';
 import { AgyPtyPermissionHandler, questionCardInputFromNative } from './permissionHandler';
 import { listAgyModels } from '@/modules/common/agyModels';
@@ -161,11 +161,22 @@ export class AgyPtyDriver extends RemoteLauncherBase {
             await this.owner.process.setMode(mode.permissionMode);
             return this.owner;
         }
-        const process = this.processFactory(this.session.path, mode, this.session.sessionId);
-        const owner: Owner = { process, key, setup: Promise.resolve(), retiring: false, transcript: null, permissions: null, failure: null };
+        const createProcess = () => this.processFactory(this.session.path, mode, this.session.sessionId);
+        const owner: Owner = { process: createProcess(), key, setup: Promise.resolve(), retiring: false, transcript: null, permissions: null, failure: null };
         this.owner = owner;
         owner.setup = (async () => {
-            await process.start();
+            try {
+                await owner.process.start();
+            } catch (error) {
+                if (!(error instanceof AgyPeerCatalogError) || this.shouldExit || owner.retiring) throw error;
+                // No user input has been submitted. Discard the terminal with
+                // the unconfirmed menu, keeping the same conversation and config.
+                await owner.process.close();
+                if (this.shouldExit || owner.retiring) throw new Error('Antigravity startup cancelled');
+                owner.process = createProcess();
+                this.session.client.sendSessionEvent({ type: 'message', message: `Antigravity peer tools: ${error.message}. If a tool is missing, use hapi inspect-peer or hapi ping-peer in the session shell.` });
+                await owner.process.start({ preloadPeerTools: false });
+            }
             if (this.shouldExit || owner.retiring) throw new Error('Antigravity startup cancelled');
             // Resume has an ID already. A fresh idle TUI creates one only when
             // it receives the first message, so it can prewarm without a DB.

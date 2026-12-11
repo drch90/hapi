@@ -30,9 +30,8 @@ export async function startAgyPeerMcp(client: ApiSessionClient, cwd: string) {
         directory = await mkdtemp(join(tmpdir(), 'hapi-agy-mcp-'));
         const configDir = join(directory, '.agents');
         await mkdir(configDir);
-        const tools = Object.fromEntries(server.toolNames.map(name => [name, { eager: true }]));
         await writeFile(join(configDir, 'mcp_config.json'), JSON.stringify({
-            mcpServers: { hapi: { serverUrl: server.url, tools } },
+            mcpServers: { hapi: { serverUrl: server.url, tools: { inspect_peer: { eager: true } } } },
         }), { mode: 0o600 });
         return { directory, stop };
     } catch (error) {

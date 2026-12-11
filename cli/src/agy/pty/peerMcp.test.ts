@@ -28,7 +28,7 @@ describe('Antigravity native peer MCP', () => {
             const config = JSON.parse(await readFile(join(bridge.directory, '.agents', 'mcp_config.json'), 'utf8'));
             const { serverUrl, tools } = config.mcpServers.hapi;
             const names = ['inspect_peer', 'list_peers', 'ping_peer', 'spawn_peer'];
-            expect(tools).toEqual(Object.fromEntries(names.map(name => [name, { eager: true }])));
+            expect(tools).toEqual({ inspect_peer: { eager: true } });
             await client.connect(new StreamableHTTPClientTransport(new URL(serverUrl)));
             expect((await client.listTools()).tools.map(tool => tool.name).sort()).toEqual(names);
             const args = { sessionIdPrefix: 'test-peer', message: 'hello' };

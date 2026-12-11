@@ -459,8 +459,11 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
 
   The native terminal loads global and workspace MCP servers. HAPI attaches
   `list_peers`, `inspect_peer`, `ping_peer`, and `spawn_peer` through a private
-  extra workspace for the session. The tools follow agy's native permission
-  settings. Set `HAPI_DISABLE_PEER_TOOLS=1` on the runner to disable them.
+  extra workspace for the session. At startup and resume, HAPI opens agy's
+  local `/mcp` panel and waits for the peer tools before sending the first
+  user prompt. The model gets `inspect_peer` directly and loads the other
+  three tool schemas on demand. Native permission settings apply. Set
+  `HAPI_DISABLE_PEER_TOOLS=1` on the runner to disable the integration.
   The retained ACP transport attaches HAPI self-session tools
   (`change_title`, `session_job`, `skill_lookup`), appends system instructions,
   and sends inline images when the agent advertises support, with path references

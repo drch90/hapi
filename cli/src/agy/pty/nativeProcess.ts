@@ -7,6 +7,7 @@ import { createAgyQuotaRecorder } from '@/agent/agyQuotaCache';
 import { killProcessTreeByPid } from '@/utils/process';
 import { logger } from '@/ui/logger';
 import { listAgyModels } from '@/modules/common/agyModels';
+import { PEER_TOOL_NAMES } from '@/modules/common/peerTools';
 import type { AgyMode, PermissionMode } from '../types';
 import { AgyIndeterminateDeliveryError, normalizeAgyInput } from './delivery';
 import { AgyTerminalScreen, matchesWrappedSegments, readAgyTerminalState, type AgyNativeMode, type AgyTerminalPermission, type AgyTerminalQuestion, type AgyTerminalState } from './terminalState';
@@ -31,6 +32,8 @@ export class AgyQuestionWriteInUnsupportedError extends Error {
     }
 }
 
+export class AgyPeerCatalogError extends Error {}
+
 export interface AgyProcess {
     readonly sessionId: string | null;
     readonly model: string | null;
@@ -38,7 +41,7 @@ export interface AgyProcess {
     readonly failure: Error | null;
     readonly revision: number;
     readonly nativeStatus: AgyNativeStatus | null;
-    start(): Promise<void>;
+    start(options?: { preloadPeerTools?: boolean }): Promise<void>;
     refreshStatus(): Promise<void>;
     setMode(mode: PermissionMode): Promise<void>;
     submit(text: string, steer: boolean, beforeSubmit: () => Promise<void>): Promise<void>;
@@ -79,6 +82,17 @@ function envForAgy(): Record<string, string> {
     // degraded SSH login path.
     for (const key of ['SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY']) delete env[key];
     return env;
+}
+
+function showsReadyPeerCatalog(lines: string[]): boolean {
+    const title = lines.lastIndexOf('MCP Servers');
+    if (title < 0) return false;
+    const panel = lines.slice(title + 1).map(line => line.trim()).filter(Boolean);
+    if (!/^Keyboard:.*\benter Actions\s+esc Exit$/i.test(panel.at(-1) ?? '')) return false;
+    return panel.some(line => {
+        const tools = /^>?\s*✓\s+hapi\s+Tools:\s*(.+)$/.exec(line)?.[1]?.split(/,\s*/);
+        return tools && PEER_TOOL_NAMES.every(name => tools.includes(name));
+    });
 }
 
 const NON_ONCE_PERMISSION_OPTION = /always|conversation|persist|settings\.json|remote settings|workspace|project|global|pattern|tell\b|what to do|differently|auto mode/i;
@@ -191,7 +205,7 @@ export class NativeAgyProcess implements AgyProcess {
         }
     }
 
-    async start(): Promise<void> {
+    async start(options: { preloadPeerTools?: boolean } = {}): Promise<void> {
         // runAgy already populated this process's catalog during normalization;
         // reuse it to distinguish the startup placeholder model from selection.
         const catalog = this.launchMode.model ? listAgyModels() : Promise.resolve(null);
@@ -252,6 +266,9 @@ export class NativeAgyProcess implements AgyProcess {
                 await this.setMode(this.launchMode.permissionMode);
                 const footerModel = this.state.footer?.split(/\s{2,}/).at(-1)?.replace(/^(?:accept-edits|auto|plan)\s*·\s*/, '').trim();
                 this.model ||= footerModel || this.launchMode.model || null;
+                if (this.peerMcpDirectory && options.preloadPeerTools !== false) {
+                    await this.exclusive(() => this.preloadPeerTools());
+                }
                 return;
             }
             if (this.state.kind === 'login' && this.state.lines.some(line => /Select login method/.test(line))) {
@@ -260,6 +277,33 @@ export class NativeAgyProcess implements AgyProcess {
             await this.waitForChange(250);
         }
         throw new Error('Antigravity did not reach its native input prompt. Check agy 1.5.2 or newer and its terminal login.');
+    }
+
+    /** The first model request snapshots ready MCP servers. Open the local catalog
+     * before accepting user input, including when resuming a native conversation. */
+    private async preloadPeerTools(): Promise<void> {
+        const idle = () => this.state.kind === 'prompt' && !this.state.busy && this.state.editor === '';
+        const selected = () => {
+            if (this.state.kind !== 'command' || this.state.editor !== '/mcp') return false;
+            const editor = this.state.lines.lastIndexOf('> /mcp');
+            return editor >= 0 && this.state.lines.slice(editor + 1).some(line => /^\s*>\s+\/mcp\s+\S/.test(line));
+        };
+        const ready = () => showsReadyPeerCatalog(this.screen.logicalLines());
+        try {
+            if (!idle()) throw new Error('Native input is busy');
+            this.write('\x1b[200~/mcp\x1b[201~');
+            await this.until(selected, 3_000, 'Native /mcp command is unavailable');
+            if (!selected()) throw new Error('Native command selection changed');
+            this.write('\r');
+            await this.until(ready, 8_000, 'Native MCP panel did not confirm the four HAPI peer tools');
+            if (!ready()) throw new Error('Native MCP panel changed');
+            const revision = this.revision;
+            this.write('\x1b');
+            await this.until(() => this.revision > revision && idle() && !ready(), 3_000, 'Native MCP panel did not close');
+        } catch (error) {
+            this.check();
+            throw new AgyPeerCatalogError(error instanceof Error ? error.message : String(error));
+        }
     }
 
     setMode(mode: PermissionMode): Promise<void> {

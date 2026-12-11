@@ -5,7 +5,7 @@ import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import type { AgentState } from '@/api/types';
 import type { AgyMode } from '../types';
-import type { AgyProcess } from './nativeProcess';
+import { AgyPeerCatalogError, type AgyProcess } from './nativeProcess';
 import type { AgyNativeStep } from './transcript';
 import type { AgyTerminalState } from './terminalState';
 import { AgyIndeterminateDeliveryError } from './delivery';
@@ -96,6 +96,27 @@ afterEach(async () => {
 });
 
 describe('Antigravity native driver', () => {
+    it('keeps the same conversation and delivers queued input once if the native MCP menu is unavailable', async () => {
+        let first = true;
+        const h = harness({ configure(native) {
+            if (first) native.start.mockRejectedValueOnce(new AgyPeerCatalogError('MCP menu unavailable'));
+            first = false;
+        } });
+        h.queue.push('continue here', MODE, 'user-input');
+        await waitFor(() => expect(h.natives[1]?.inputs).toHaveLength(1));
+        expect(h.natives).toHaveLength(2);
+        expect(h.natives[0]!.start).toHaveBeenCalledExactlyOnceWith();
+        expect(h.natives[0]!.inputs).toHaveLength(0);
+        expect(h.natives[1]!.start).toHaveBeenCalledWith({ preloadPeerTools: false });
+        expect(h.natives[1]!.sessionId).toBe(ID);
+        expect(h.client.sendSessionEvent).toHaveBeenCalledWith({
+            type: 'message', message: expect.stringContaining('MCP menu unavailable'),
+        });
+        h.acknowledge('continue here');
+        h.finish();
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+    });
+
     it('collects completed native calls while idle without submitting input or replaying prior history', async () => {
         const transcript = new MemoryTranscript();
         const usage = { requestId: 'historical', inputTokens: 1, outputTokens: 2, cacheWriteTokens: 0, cacheReadTokens: 0, thinkingTokens: 1 };
