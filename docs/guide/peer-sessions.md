@@ -44,7 +44,7 @@ Agents are instructed that `/sessions/<id>` is a hub path, not a file, and to ca
 | `queue` | Add the message to the target's queue. It runs after the current turn, or starts a turn if the target is idle. |
 | `steer` | Insert the message into the target's running turn. Refused, with nothing sent, if the target is inactive, idle, controlled from its local terminal, or its agent cannot steer. |
 
-Steering is supported for remote Claude, Codex, OpenCode, Pi, Cursor ACP, and Antigravity (ACP) sessions. Steering does not abort the target's turn or guarantee an immediate answer. Use `steer` for findings the peer needs now, such as a correction or blocker; use `queue` for updates that can wait.
+Steering is supported for remote Claude, Codex, OpenCode, Pi, Cursor ACP, and Antigravity (native terminal and ACP) sessions. The target continues its current turn. Use `steer` for findings the peer needs now, such as a correction or blocker. Use `queue` for updates that can wait.
 
 From the shell: `hapi ping-peer <id> <message> --delivery-mode auto|queue|steer`. Read the message from a file with `--message-file PATH`, or from stdin with `--message-file -`.
 
@@ -121,7 +121,7 @@ In the web composer, type `$` to pick the skill from the list. The iOS and Andro
 
 The skill is a plain `SKILL.md`. To change how your leaders work, edit your installed copy; `npx skills update` replaces it with the published version.
 
-The leader needs the peer tools, so the skill does not work with Antigravity, or on a runner with `HAPI_DISABLE_PEER_TOOLS` set.
+The leader needs the peer tools. Use a runner with peer tools enabled.
 
 ### Spawn defaults
 
@@ -138,7 +138,7 @@ The leader needs the peer tools, so the skill does not work with Antigravity, or
 | Cursor (ACP) | Remote |
 | GitHub Copilot, Kimi, Grok | Remote |
 | DeepSeek Harness | Offered over ACP; usable only if the configured DSH ACP server accepts MCP servers (see [Agents](./agents.md)) |
-| Antigravity | Not offered. It can still receive messages, including steers, from other sessions. |
+| Antigravity | Native terminal (`hapi agy`). The retained ACP transport uses the peer CLI commands. |
 
 Any session can be the target of `ping_peer` and `inspect_peer`, whatever its agent.
 

@@ -11,6 +11,14 @@ describe('Antigravity session-only configuration', () => {
         expect(settings.statusLine).toMatchObject({ enabled: true, stack_with_default: true });
         expect(args.includes('--dangerously-skip-permissions')).toBe(mode === 'always-proceed');
         expect(args).not.toContain('--mode');
+        expect(args).not.toContain('--add-dir');
+    });
+
+    it.each([null, '42c2e6b6-efca-4b44-85bb-746e6ef993ad'])('mounts the peer workspace on launch and resume (%s)', id => {
+        const directory = '/tmp/agy peer tools';
+        const args = agyLaunchArgs({ permissionMode: 'request-review' }, '/tmp/native.log', id, '/tmp/status.json', directory);
+        expect(args.slice(args.indexOf('--add-dir'), args.indexOf('--add-dir') + 2)).toEqual(['--add-dir', directory]);
+        if (id) expect(args).toContain(`--conversation=${id}`);
     });
 
     it('keeps omitted native fields distinct from an unrecognized status payload', () => {

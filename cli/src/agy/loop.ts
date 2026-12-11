@@ -9,6 +9,7 @@ import type { SessionEffort, SessionModel } from '@/api/types';
 
 interface AgyLoopOptions {
     path: string;
+    peerMcpDirectory?: string;
     startingMode?: 'local' | 'remote';
     startedBy?: 'runner' | 'terminal';
     onModeChange: (mode: 'local' | 'remote') => void;
@@ -58,7 +59,7 @@ export async function agyLoop(opts: AgyLoopOptions): Promise<void> {
             logger.debug('[agy-loop] Local mode not supported; switching to remote');
             return 'switch';
         },
-        runRemote: agyPtyDriver,
+        runRemote: session => agyPtyDriver(session, opts.peerMcpDirectory),
         onSessionReady: opts.onSessionReady
     });
 }

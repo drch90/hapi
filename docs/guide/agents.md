@@ -457,9 +457,11 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   `hapi agy --permission-mode auto` / `hapi agy --permission-mode plan`.
   Mode settings apply only to this process and do not rewrite global settings.
 
-  MCP servers are loaded natively from `~/.gemini/config/mcp_config.json` or
-  workspace `.agents/mcp_config.json`. The native terminal keeps this configuration.
-  The retained ACP transport additionally attaches HAPI self-session tools
+  The native terminal loads global and workspace MCP servers. HAPI attaches
+  `list_peers`, `inspect_peer`, `ping_peer`, and `spawn_peer` through a private
+  extra workspace for the session. The tools follow agy's native permission
+  settings. Set `HAPI_DISABLE_PEER_TOOLS=1` on the runner to disable them.
+  The retained ACP transport attaches HAPI self-session tools
   (`change_title`, `session_job`, `skill_lookup`), appends system instructions,
   and sends inline images when the agent advertises support, with path references
   as fallback. Antigravity manifest/plugin skill discovery is also supported.

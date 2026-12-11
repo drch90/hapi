@@ -614,6 +614,6 @@ export class AgyPtyDriver extends RemoteLauncherBase {
     }
 }
 
-export async function agyPtyDriver(session: AgySession): Promise<'switch' | 'exit'> {
-    return new AgyPtyDriver(session).launch();
+export async function agyPtyDriver(session: AgySession, peerMcpDirectory?: string): Promise<'switch' | 'exit'> {
+    return new AgyPtyDriver(session, (cwd, mode, id) => createAgyProcess(cwd, mode, id, peerMcpDirectory)).launch();
 }

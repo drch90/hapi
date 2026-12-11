@@ -54,7 +54,7 @@ export function nativeModeFor(mode: PermissionMode): AgyNativeMode {
     return mode === 'auto' || mode === 'plan' ? mode : 'default';
 }
 
-export function agyLaunchArgs(mode: AgyMode, logPath: string, sessionId: string | null, statusPath: string): string[] {
+export function agyLaunchArgs(mode: AgyMode, logPath: string, sessionId: string | null, statusPath: string, peerMcpDirectory?: string): string[] {
     if (sessionId && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(sessionId)) {
         throw new Error('Invalid native Antigravity session ID');
     }
@@ -63,6 +63,7 @@ export function agyLaunchArgs(mode: AgyMode, logPath: string, sessionId: string 
         '--settings', JSON.stringify({ agentMode: nativeMode === 'default' ? '' : nativeMode,
             toolPermission: 'request-review', queuedMessages: 'send-immediately', statusLine: agyStatusLine(statusPath) }),
         '--log-file', logPath,
+        ...(peerMcpDirectory ? ['--add-dir', peerMcpDirectory] : []),
         ...(sessionId ? [`--conversation=${sessionId}`] : []),
         ...(mode.permissionMode === 'always-proceed' ? ['--dangerously-skip-permissions'] : []),
         ...(mode.model ? ['--model', mode.model] : []),
@@ -112,7 +113,8 @@ export class NativeAgyProcess implements AgyProcess {
     model: string | null = null;
     state = readAgyTerminalState(this.screen);
 
-    constructor(private readonly cwd: string, private readonly launchMode: AgyMode, private readonly resumeSessionId: string | null) {
+    constructor(private readonly cwd: string, private readonly launchMode: AgyMode, private readonly resumeSessionId: string | null,
+        private readonly peerMcpDirectory?: string) {
         this.sessionId = resumeSessionId;
     }
 
@@ -199,7 +201,7 @@ export class NativeAgyProcess implements AgyProcess {
         this.check();
         const logPath = join(this.directory, 'native.log');
         this.statusPath = join(this.directory, 'status.json');
-        const args = agyLaunchArgs(this.launchMode, logPath, this.sessionId, this.statusPath);
+        const args = agyLaunchArgs(this.launchMode, logPath, this.sessionId, this.statusPath, this.peerMcpDirectory);
         this.pty.spawn({ command: getAgentLaunchCommand('agy'), args, cwd: this.cwd, env: envForAgy(), cols: this.screen.cols, rows: this.screen.rows,
             onData: data => {
                 if (this.closed) return;
@@ -658,6 +660,6 @@ function readCompactResult(state: AgyTerminalState): string | null {
     return null;
 }
 
-export function createAgyProcess(path: string, mode: AgyMode, sessionId: string | null): AgyProcess {
-    return new NativeAgyProcess(path, mode, sessionId);
+export function createAgyProcess(path: string, mode: AgyMode, sessionId: string | null, peerMcpDirectory?: string): AgyProcess {
+    return new NativeAgyProcess(path, mode, sessionId, peerMcpDirectory);
 }

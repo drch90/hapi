@@ -18,13 +18,9 @@ export const AGY_SAFE_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
     'skill_lookup'
 ] as const;
 
-const SESSION_CITATION_UNEXPOSED_STEER =
-    'When the user cites another HAPI session as [title](/sessions/<id>), ' +
-    'Copy-reference prose See session "…" (/sessions/<id>) for context, ' +
-    'or a bare /sessions/<id>, extract that <id>. ' +
-    '/sessions/<id> is a HAPI hub path, not a local filesystem path - do not Grep, Glob, or Read it as a file. ' +
-    'Peer session MCP tools are not exposed in this Antigravity session; ' +
-    'ask the user to paste the relevant context from that session instead.';
+const SESSION_CITATION_CLI_STEER = buildSessionCitationSteerInstruction({
+    inspectTool: '`hapi inspect-peer <id>`',
+}) + ' Use `hapi ping-peer <id> <message>` to message a peer.';
 
 /**
  * Builds durable HAPI session guidance injected via Antigravity ACP's
@@ -53,7 +49,7 @@ export function getAgySystemPromptAppend(
             inspectTool: 'inspect_peer',
         }));
     } else {
-        lines.push(SESSION_CITATION_UNEXPOSED_STEER);
+        lines.push(SESSION_CITATION_CLI_STEER);
     }
 
     if (toolSet.has('skill_lookup')) {

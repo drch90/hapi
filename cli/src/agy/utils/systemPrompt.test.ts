@@ -30,13 +30,21 @@ describe('getAgySystemPromptAppend & server-side AGY HAPI MCP bridge boundary', 
         expect(prompt).toContain('"change_title"');
         expect(prompt).toContain('skill_lookup');
         expect(prompt).toContain('Session jobs (`hapi job run`)');
-        expect(prompt).toContain('/sessions/<id> is a HAPI hub path');
-        expect(prompt).toContain('Peer session MCP tools are not exposed in this Antigravity session');
+        expect(prompt).toContain('/sessions/<id>');
+        expect(prompt).toContain('hapi inspect-peer <id>');
+        expect(prompt).toContain('hapi ping-peer <id> <message>');
         expect(prompt).not.toContain('read it with inspect_peer');
         expect(prompt).not.toContain('call "ping_peer"');
         expect(prompt).not.toContain('call "list_peers"');
         expect(prompt).not.toContain('call "spawn_peer"');
         expect(getAgySystemPromptAppend(['change_title'], {})).not.toContain('Session jobs (`hapi job run`)');
+    });
+
+    it('omits the peer CLI fallback when the runner disables peer tools', () => {
+        const prompt = getAgySystemPromptAppend(AGY_SAFE_HAPI_MCP_TOOLS, { HAPI_DISABLE_PEER_TOOLS: 'yes' });
+        expect(prompt).not.toContain('hapi inspect-peer');
+        expect(prompt).not.toContain('hapi ping-peer');
+        expect(prompt).toContain('disabled');
     });
 
     it('includes peer citation tool instructions when peer tools are explicitly enabled', () => {

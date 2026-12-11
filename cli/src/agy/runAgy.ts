@@ -19,6 +19,7 @@ import { normalizeAgyModelSelection } from './utils/agyModelSelection';
 import { formatAgyConfig, resolveAgyCommand } from './commands';
 import type { AgySession } from './session';
 import { agyImageAttachmentsFor } from './utils/agyPromptContent';
+import { startAgyPeerMcp } from './pty/peerMcp';
 
 export async function runAgy(opts: {
     startedBy?: 'runner' | 'terminal';
@@ -81,12 +82,22 @@ export async function runAgy(opts: {
     const sessionWrapperRef: { current: AgySession | null } = { current: null };
     const pendingInput = new Set<string>();
     const cancelledInput = new Set<string>();
+    let peerMcp: ReturnType<typeof startAgyPeerMcp> | undefined;
+    let closing = false;
 
     const lifecycle = createRunnerLifecycle({
         session,
         logTag: 'agy',
         stopKeepAlive: () => sessionWrapperRef.current?.stopKeepAlive(),
-        onBeforeClose: () => sessionWrapperRef.current?.kill(),
+        onBeforeClose: async () => {
+            closing = true;
+            try {
+                await sessionWrapperRef.current?.kill();
+            } finally {
+                const bridge = await peerMcp;
+                await bridge?.stop();
+            }
+        },
         onAfterClose: () => undefined,
     });
 
@@ -228,8 +239,16 @@ export async function runAgy(opts: {
             });
         });
 
+        if (closing) return;
+        peerMcp = startAgyPeerMcp(session, workingDirectory).catch(error => {
+            session.sendSessionEvent({ type: 'error', message: `Could not attach Antigravity peer tools: ${String(error)}` });
+            return null;
+        });
+        const bridge = await peerMcp;
+        if (closing) return;
         await agyLoop({
             path: workingDirectory,
+            peerMcpDirectory: bridge?.directory,
             startingMode,
             startedBy,
             messageQueue,

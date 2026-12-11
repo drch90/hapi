@@ -15,16 +15,22 @@ const mocks = vi.hoisted(() => ({
     sendAgentMessage: vi.fn(),
     onCancelQueuedMessage: vi.fn(),
     cleanup: vi.fn(),
+    startPeerMcp: vi.fn(),
+    registerLifecycle: vi.fn(),
     markCrash: vi.fn(),
 }))
 
 vi.mock('./loop', () => ({ agyLoop: mocks.loop }))
+vi.mock('./pty/peerMcp', () => ({ startAgyPeerMcp: mocks.startPeerMcp }))
 vi.mock('@/agent/sessionFactory', () => ({ bootstrapSession: mocks.bootstrap, bootstrapExistingSession: mocks.existing }))
 vi.mock('@/modules/common/agyModels', () => ({ listAgyModels: mocks.listModels }))
 vi.mock('@/agent/runnerLifecycle', () => ({
-    createRunnerLifecycle: () => ({
-        registerProcessHandlers: vi.fn(), cleanupAndExit: mocks.cleanup, markCrash: mocks.markCrash, setSessionEndReason: vi.fn(),
-    }),
+    createRunnerLifecycle: (options: { onBeforeClose: () => Promise<void> }) => {
+        mocks.registerLifecycle(options)
+        return {
+            registerProcessHandlers: vi.fn(), cleanupAndExit: mocks.cleanup, markCrash: mocks.markCrash, setSessionEndReason: vi.fn(),
+        }
+    },
     createModeChangeHandler: () => vi.fn(),
 }))
 vi.mock('@/claude/registerKillSessionHandler', () => ({ registerKillSessionHandler: vi.fn() }))
@@ -50,6 +56,7 @@ describe('runAgy model and effort config', () => {
     })
     beforeEach(() => {
         vi.resetAllMocks()
+        mocks.startPeerMcp.mockResolvedValue(null)
         type Delivery = { message: { content: { text: string } }; localId?: string }
         const pending: Delivery[] = []
         let onMessage: ((message: Delivery['message'], localId?: string) => void) | undefined
@@ -81,14 +88,44 @@ describe('runAgy model and effort config', () => {
     })
 
     it.each([false, true])('normalizes launch/resume selection (existing=%s)', async (existing) => {
+        const bridge = { directory: '/tmp/agy-peer-test', stop: vi.fn() }
+        mocks.startPeerMcp.mockResolvedValue(bridge)
         await runAgy({
             model: 'gemini-4-argon-medium', effort: 'high', workingDirectory: '/tmp',
             ...(existing ? { existingSessionId: 'hub-session', resumeSessionId: 'brain-session' } : {}),
         })
-        expect(mocks.loop).toHaveBeenCalledWith(expect.objectContaining({ model: 'gemini-4-argon', effort: 'high' }))
+        expect(mocks.loop).toHaveBeenCalledWith(expect.objectContaining({
+            model: 'gemini-4-argon', effort: 'high', peerMcpDirectory: bridge.directory,
+        }))
+        expect(mocks.startPeerMcp).toHaveBeenCalledWith(expect.anything(), '/tmp')
+        await mocks.registerLifecycle.mock.calls[0]![0].onBeforeClose()
+        expect(bridge.stop).toHaveBeenCalledOnce()
         if (!existing) {
             expect(mocks.bootstrap).toHaveBeenCalledWith(expect.objectContaining({ model: 'gemini-4-argon-medium', effort: 'high' }))
         }
+    })
+
+    it('closes a pending peer bridge without launching agy after shutdown', async () => {
+        const bridge = { directory: '/tmp/agy-peer-test', stop: vi.fn() }
+        let finishSetup!: (value: typeof bridge) => void
+        mocks.startPeerMcp.mockReturnValue(new Promise(resolve => { finishSetup = resolve }))
+        const run = runAgy({ workingDirectory: '/tmp' })
+        await vi.waitFor(() => expect(mocks.startPeerMcp).toHaveBeenCalledOnce())
+        const close = mocks.registerLifecycle.mock.calls[0]![0].onBeforeClose()
+        finishSetup(bridge)
+        await Promise.all([run, close])
+        expect(bridge.stop).toHaveBeenCalledOnce()
+        expect(mocks.loop).not.toHaveBeenCalled()
+    })
+
+    it('opens the native session and reports a peer MCP startup failure', async () => {
+        mocks.startPeerMcp.mockRejectedValue(new Error('could not listen'))
+        await runAgy({ workingDirectory: '/tmp' })
+        const { session } = await mocks.bootstrap.mock.results[0]!.value
+        expect(session.sendSessionEvent).toHaveBeenCalledWith({
+            type: 'error', message: expect.stringContaining('could not listen'),
+        })
+        expect(mocks.loop).toHaveBeenCalledWith(expect.objectContaining({ peerMcpDirectory: undefined }))
     })
 
     it.each([false, true])('bootstraps before a slow catalog, buffers early input, and orders RPC after initialization (existing=%s)', async (existing) => {
