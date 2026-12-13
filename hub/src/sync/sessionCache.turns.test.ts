@@ -23,6 +23,54 @@ function turns(store: Store) {
 }
 
 describe('SessionCache turn recording', () => {
+    it('ends a short native turn immediately even when guidance added queued-thinking grace during the turn', () => {
+        const { store, cache, session } = setup()
+        try {
+            cache.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: true })
+            store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'guidance' } }, 'guide')
+            cache.markMessageQueued(session.id)
+            store.messages.markMessagesInvoked(session.id, ['guide'], Date.now())
+            cache.clearQueuedThinkingGrace(session.id)
+            cache.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: false })
+            expect(cache.getSession(session.id)?.thinking).toBe(false)
+            expect(turns(store)[0]?.endedAt).not.toBeNull()
+        } finally { store.close() }
+    })
+
+    it('preserves grace for another immediate prompt when a durable native ACK clears the previous one', () => {
+        const { store, cache, session } = setup()
+        try {
+            cache.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: true })
+            for (const localId of ['guide', 'next']) {
+                store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: localId } }, localId)
+                cache.markMessageQueued(session.id)
+            }
+            store.messages.markMessagesInvoked(session.id, ['guide'], Date.now())
+            cache.clearQueuedThinkingGrace(session.id)
+            cache.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: false })
+            expect(cache.getSession(session.id)?.thinking).toBe(true)
+            store.messages.markMessagesInvoked(session.id, ['next'], Date.now())
+            cache.clearQueuedThinkingGrace(session.id)
+            cache.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: false })
+            expect(cache.getSession(session.id)?.thinking).toBe(false)
+        } finally { store.close() }
+    })
+
+    it('converges after reconnect replays idle before the delayed durable consumed ACK', () => {
+        const { store, cache, session } = setup()
+        try {
+            cache.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: false })
+            store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'native input' } }, 'native')
+            cache.markMessageQueued(session.id)
+            cache.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: false })
+            expect(cache.getSession(session.id)?.thinking).toBe(true)
+            store.messages.markMessagesInvoked(session.id, ['native'], Date.now())
+            cache.clearQueuedThinkingGrace(session.id)
+            cache.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: false })
+            expect(cache.getSession(session.id)?.thinking).toBe(false)
+        } finally { store.close() }
+    })
+
     it('records a turn from thinking on to thinking off', () => {
         const { store, cache, session } = setup()
         try {

@@ -51,6 +51,27 @@ describe('Antigravity native terminal state', () => {
         expect(readAgyTerminalState(screen)).toMatchObject({ kind: 'prompt', editor: 'Run exactly the requested command.', editing: true });
     });
 
+    it.each(['  ? for shortcuts  Model', '? for help  plan · Model', 'Press ESC to cancel  Model', '  escape to interrupt  Model'])('reads padded and alternate footer hints: %s', footer => {
+        const screen = paint([separator, '>', separator, footer], { row: 1, col: 2 });
+        const state = readAgyTerminalState(screen);
+        expect(state).toMatchObject({ kind: 'prompt', editor: '', busy: /cancel|interrupt/i.test(footer) });
+        expect(state.editing).toBeUndefined();
+    });
+
+    it('recognizes an empty editor with hidden hints or a delayed footer without treating it as editing', () => {
+        const hidden = paint([separator, '>', separator, '                                             Gemini · low'], { row: 1, col: 2 });
+        expect(readAgyTerminalState(hidden)).toMatchObject({ kind: 'prompt', editor: '', busy: false });
+        expect(readAgyTerminalState(hidden).editing).toBeUndefined();
+        const missing = paint([separator, '> ', separator], { row: 1, col: 2 });
+        expect(readAgyTerminalState(missing)).toMatchObject({ kind: 'prompt', editor: '', busy: false });
+        expect(readAgyTerminalState(paint([separator, '> ', separator, 'Further model output'], { row: 3, col: 4 })).kind).toBe('other');
+    });
+
+    it.each(['Type a message...', 'Ask me anything…'])('recognizes the empty native placeholder %s only at the empty cursor', text => {
+        expect(readAgyTerminalState(paint([separator, `> ${text}`, separator, '? for shortcuts'], { row: 1, col: 2 })).editor).toBe('');
+        expect(readAgyTerminalState(paint([separator, `> ${text}`, separator, '                                      Gemini'], { row: 1, col: text.length + 2 })).editor).toBe(text);
+    });
+
     it('recognizes slash completion separately from model work or permission input', () => {
         const screen = paint([separator, '> /compact', separator, '> /compact  Compact the conversation', '',
             '  ↑/↓ Navigate · enter Select · tab Complete', 'esc to cancel  Model'], { row: 1, col: 10 });

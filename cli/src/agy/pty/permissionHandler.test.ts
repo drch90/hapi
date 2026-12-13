@@ -52,7 +52,9 @@ function harness(cwd = '/workspace') {
     };
     const abort = vi.fn(async () => { active = false; });
     const errors = vi.fn();
-    const source = { read: async (fromIndex: number) => steps.filter(step => step.index >= fromIndex), maxIndex: async () => Math.max(...steps.map(s => s.index)), close() {} };
+    const source = { read: async (fromIndex: number) => steps.filter(step => step.index >= fromIndex),
+        readIndices: async (indices: readonly number[]) => steps.filter(step => indices.includes(step.index)),
+        maxIndex: async () => Math.max(...steps.map(s => s.index)), close() {} };
     const handler = new AgyPtyPermissionHandler(client as never, native as unknown as AgyProcess, source, () => active, abort, errors, cwd);
     return { handler, native, errors, abort, state: () => state, current: () => steps[0]!,
         setStep: (value: AgyNativeStep) => { steps = [value]; },

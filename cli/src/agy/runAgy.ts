@@ -133,7 +133,7 @@ export async function runAgy(opts: {
         session.onCancelQueuedMessage((localId) => {
             const removed = messageQueue.cancelByLocalId(localId) || pendingInput.has(localId);
             if (pendingInput.has(localId)) cancelledInput.add(localId);
-            logger.debug(`[agy] cancelByLocalId(${localId}): ${removed ? 'removed' : 'not found'}`);
+            logger.debug('[agy] Queue cancel', { localId, result: removed });
             return removed;
         });
         session.onRetryQueuedMessage(localId => messageQueue.releaseIndeterminateReservation(localId));

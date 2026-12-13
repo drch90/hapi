@@ -445,6 +445,9 @@ export type AgyTerminalQuestion = {
 
 export const MCP_CONFIRMATION_QUESTION = 'Allow calling this tool?';
 
+const PROMPT_HINTS = /^(?:\? for (?:shortcuts|help)|(?:press )?(?:esc|escape) to (?:cancel|interrupt|stop)|press ctrl\+d again to exit|press (?:up|↑) to edit queued messages)/i;
+const BUSY_PROMPT_HINTS = /^(?:(?:press )?(?:esc|escape) to (?:cancel|interrupt|stop)|press (?:up|↑) to edit queued messages)/i;
+
 const FILE_CONFIRMATION_QUESTIONS = new Set([
     'Accept this file edit?',
     'Allow creation of this file?',
@@ -525,7 +528,7 @@ function isTrailingDialogFooter(lines: string[]): boolean {
     const nonBlank = lines.map(line => line.trimEnd()).filter(line => line.trim().length > 0 && !/^─{10,}\s*$/.test(line));
     if (nonBlank.length === 0) return true;
     if (nonBlank.length > 1) return false;
-    return /^(?:esc to cancel|\? for shortcuts|press ctrl\+d again to exit|Press up to edit queued messages)/.test(nonBlank[0]!)
+    return PROMPT_HINTS.test(nonBlank[0]!.trimStart())
         || /^\s{2,}\S/.test(nonBlank[0]!);
 }
 
@@ -808,7 +811,7 @@ export function readAgyTerminalState(screen: AgyTerminalScreen): AgyTerminalStat
     }
     for (let i = lines.length - 1; i >= 2; i--) {
         const footer = lines[i]!;
-        const hints = /^(?:\? for shortcuts|esc to cancel|press ctrl\+d again to exit|Press up to edit queued messages)/.test(footer);
+        const hints = PROMPT_HINTS.test(footer.trimStart());
         if (!hints && !/^\s{2,}\S/.test(footer)) continue;
         if (!/^─{10,}\s*$/.test(lines[i - 1]!)) continue;
         let top = i - 2;
@@ -816,19 +819,31 @@ export function readAgyTerminalState(screen: AgyTerminalScreen): AgyTerminalStat
         if (top < 0 || !/^>/.test(lines[top + 1] ?? '')) continue;
         const nativeMode = footer.match(/\b(accept-edits|auto|plan)\s*·/)?.[1] as AgyNativeMode | undefined;
         let editor = lines.slice(top + 1, i - 1).map((line, index) => index === 0 ? line.replace(/^> ?/, '') : line.replace(/^  /, '')).join('\n').trimEnd();
-        if (!hints && (!editor || screen.cursor.row <= top || screen.cursor.row >= i - 1)) continue;
+        if (!hints && (screen.cursor.row <= top || screen.cursor.row >= i - 1)) continue;
         // A mode-change hint is painted as an editor placeholder. Its cursor
         // stays at the empty input position; it is not text waiting to be sent.
         // The empty-compaction notice keeps the idle shortcut footer but does
         // not restore the VT cursor to the editor. Actual pasted text hides
         // that footer, so it must remain intact even when its words match.
-        if (editor === 'Nothing to compact yet.' && footer.startsWith('? for shortcuts')) editor = '';
+        if (editor === 'Nothing to compact yet.' && /^\? for shortcuts/i.test(footer.trimStart())) editor = '';
         else if (screen.cursor.row === top + 1 && screen.cursor.col === 2
-            && /^(?:Plan mode:|Auto mode:|Accept-edits mode:|Default mode:)/.test(editor)
-            && editor.includes('shift+tab to cycle')) editor = '';
-        return { kind: 'prompt', busy: /^(?:esc to cancel|Press up to edit queued messages)/.test(footer), mode: nativeMode ?? 'default',
-            editor, ...(!hints ? { editing: true } : {}),
+            && (/^(?:Plan|Auto|Accept[- ]edits|Default) mode:/i.test(editor)
+                && /shift\s*\+\s*tab to (?:cycle|switch)/i.test(editor)
+                || hints && /^(?:Type (?:a|your) message|Ask (?:me )?anything)(?:[.…]|\s*$)/i.test(editor))) editor = '';
+        return { kind: 'prompt', busy: BUSY_PROMPT_HINTS.test(footer.trimStart()), mode: nativeMode ?? 'default',
+            editor, ...(!hints && editor !== '' ? { editing: true } : {}),
             footer, lines };
+    }
+    // Footer paints can lag the editor. An empty, trailing prompt box with
+    // its cursor at the input position is still an idle screen signal.
+    for (let bottom = lines.length - 1; bottom >= 2; bottom--) {
+        if (!/^─{10,}\s*$/.test(lines[bottom]!)) continue;
+        if (lines.slice(bottom + 1).some(line => line.trim())) break;
+        const top = bottom - 2;
+        if (/^─{10,}\s*$/.test(lines[top]!) && /^>\s*$/.test(lines[top + 1]!)
+            && screen.cursor.row === top + 1 && screen.cursor.col === 2) {
+            return { ...base, kind: 'prompt', editor: '' };
+        }
     }
     return { ...base, kind: /Signing in|Select login method/.test(text) ? 'login' : 'other' };
 }

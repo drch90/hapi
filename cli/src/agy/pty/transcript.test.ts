@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { AgyTranscriptCursor, decodeAgyExecutionFailure, decodeAgyStep, matchesAgyReceipt, type AgyNativeStep } from './transcript';
 
 function varint(value: number): number[] {
@@ -16,6 +20,42 @@ const decode = (...parts: Uint8Array[]) => decodeAgyStep({ idx: 3, step_type: 13
     step_payload: Uint8Array.from(parts.flatMap(part => [...part])) });
 
 describe('native Antigravity trajectory', () => {
+    it('reconstructs ordered @file and directory mentions alongside native user_response', () => {
+        const input = '@/tmp/notes.txt @/tmp/image one.png\n\nDescribe both files';
+        const step = decode(number(1, 14), number(4, 3), message(19,
+            string(2, 'Describe both files'),
+            message(3, message(2, message(1, string(1, '/tmp/notes.txt')))),
+            message(3, string(1, ' ')),
+            message(3, message(2, message(1, string(5, 'file:///tmp/image%20one.png')))),
+            message(3, string(1, '\n\nDescribe both files'))));
+        expect(step.userText).toBe('Describe both files');
+        expect(step.userTextWithMentions).toBe(input);
+        expect(matchesAgyReceipt(step, input, 'auto')).toBe(true);
+        expect(matchesAgyReceipt(step, input.replace('notes.txt', 'other.txt'), 'auto')).toBe(false);
+        const directory = decode(number(1, 14), number(4, 3), message(19,
+            message(3, message(2, message(2, string(1, '/tmp/project')))), message(3, string(1, ' inspect'))));
+        expect(matchesAgyReceipt(directory, '@/tmp/project inspect', 'auto')).toBe(true);
+        const range = decode(number(1, 14), number(4, 3), message(19,
+            message(3, message(2, message(10, string(1, 'file:///tmp/code.ts'))))));
+        expect(matchesAgyReceipt(range, '@/tmp/code.ts', 'auto')).toBe(true);
+    });
+
+    it('keeps unknown scope items out of reconstructed receipt candidates', () => {
+        const step = decode(number(1, 14), number(4, 3), message(19,
+            message(3, string(1, 'inspect ')), message(3, message(2, message(19, string(1, 'resource'))))));
+        expect(step.userTextWithMentions).toBeUndefined();
+        expect(matchesAgyReceipt(step, 'inspect @resource', 'auto')).toBe(false);
+    });
+
+    it('decodes SYSTEM_MESSAGE wakeups and native daemon output without marking the native command terminal', () => {
+        const system = decode(number(1, 101), number(4, 3), message(114, string(1, 'Background task completed')));
+        expect(system.systemMessage).toBe('Background task completed');
+        const command = decode(number(1, 21), number(4, 2), message(28, number(32, 1), message(21, string(1, 'Server ready'))),
+            message(5, message(4, string(1, 'daemon'), string(2, 'run_command'), string(3, '{}'))));
+        expect(command).toMatchObject({ background: true, terminal: false, tool: { output: 'Server ready' } });
+        expect(system.revision).not.toBe(decode(number(1, 101), number(4, 3), message(114, string(1, 'Other task'))).revision);
+    });
+
     it('reads retry and final ERROR_MESSAGE details from field 24.3', () => {
         const retry = 'API error (attempt 1): stream idle timeout';
         const summary = 'Agent execution terminated due to error.';
@@ -49,6 +89,7 @@ describe('native Antigravity trajectory', () => {
         const source = {
             maxIndex: async () => rows.at(-1)!.index,
             read: async (from: number) => rows.filter(row => row.index >= from),
+            readIndices: async (indices: readonly number[]) => rows.filter(row => indices.includes(row.index)),
             latestExecutionFailure: async () => failure,
             close() {},
         };
@@ -122,7 +163,7 @@ describe('native Antigravity trajectory', () => {
         expect(step).toMatchObject({ text: 'Hel', thinking: 'Consider the request', messageId: 'bot-id', terminal: false });
     });
 
-    it('requires exact receipts, with the native prefix allowed only in Plan', () => {
+    it('requires matching receipt content, with the native prefix allowed only in Plan', () => {
         const step = decode(number(1, 14), number(4, 3), message(5, number(33, 1)), message(19, string(2, '/plan hello')));
         expect(step.interrupting).toBe(true);
         expect(matchesAgyReceipt(step, 'hello', 'plan')).toBe(true);
@@ -139,14 +180,15 @@ describe('native Antigravity trajectory', () => {
         { input: '\n  hello\n    world\n\n', receipt: '/plan hello\n    world', mode: 'plan' },
         { input: '\n  hello\n    world\n\n', receipt: '/plan \n  hello\n    world', mode: 'plan' },
         { input: `  ${'line\n'.repeat(20)}\n`, receipt: `  ${'line\n'.repeat(20).trimEnd()}`, mode: 'auto' },
+        { input: 'hello world', receipt: 'hello  world', mode: 'auto' },
+        { input: 'hello\n    world', receipt: 'hello\nworld', mode: 'auto' },
+        { input: 'hello\tworld  \n  next\tline\t', receipt: 'hello    world\nnext line', mode: 'auto' },
     ])('matches native boundary whitespace normalization: $mode, $input', ({ input, receipt, mode }) => {
         const step = decode(number(1, 14), number(4, 3), message(19, string(2, receipt)));
         expect(matchesAgyReceipt(step, input, mode)).toBe(true);
     });
 
     it.each([
-        { input: 'hello world', receipt: 'hello  world', mode: 'auto' },
-        { input: 'hello\n    world', receipt: 'hello\nworld', mode: 'auto' },
         { input: 'hello\nworld', receipt: 'hello world', mode: 'auto' },
         { input: 'hello\nworld\n', receipt: 'hello', mode: 'auto' },
         { input: 'hello\n', receipt: '/plan hello', mode: 'auto' },
@@ -218,7 +260,7 @@ describe('native Antigravity trajectory', () => {
     ])('handles $name without confusing its lifetime with turn completion', async ({ tool, status, input, settled }) => {
         const row = { ...decode(number(1, 132), number(4, status),
             message(5, message(4, string(1, 'native-command'), string(2, tool), string(3, JSON.stringify(input))))), index: 0 };
-        const source = { maxIndex: async () => 0, read: async () => [row], close() {} };
+        const source = { maxIndex: async () => 0, read: async () => [row], readIndices: async () => [row], close() {} };
         const cursor = new AgyTranscriptCursor(source, 0);
         await cursor.refresh();
         expect(cursor.settled).toBe(settled);
@@ -229,7 +271,8 @@ describe('native Antigravity trajectory', () => {
         const base = decode(number(1, 15), number(4, 3));
         const rows: AgyNativeStep[] = Array.from({ length: 514 }, (_, index) => ({ ...base, index, text: `row-${index}` }));
         rows[1] = { ...rows[1]!, status: 8, terminal: false, text: 'partial' };
-        const source = { maxIndex: async () => rows.length - 1, read: async (from: number) => rows.slice(from, from + 512), close() {} };
+        const source = { maxIndex: async () => rows.length - 1, read: async (from: number) => rows.slice(from, from + 512),
+            readIndices: async (indices: readonly number[]) => rows.filter(row => indices.includes(row.index)), close() {} };
         const cursor = new AgyTranscriptCursor(source, 1);
         await cursor.refresh();
         expect(cursor.steps.size).toBe(513);
@@ -239,5 +282,128 @@ describe('native Antigravity trajectory', () => {
         await cursor.refresh();
         expect(cursor.steps.get(1)?.text).toBe('complete');
         expect(cursor.settled).toBe(true);
+    });
+
+    it.each(['run_command', 'schedule', 'invoke_subagent', 'run_workflow'])('settles %s only after its associated foreground response', async tool => {
+        const running = { ...decode(number(1, 132), number(4, 2), message(5, string(12, 'run'),
+            message(4, string(1, 'async'), string(2, tool), string(3, '{"IsDaemon":false}')))), index: 0 };
+        const response = { ...decode(number(1, 15), number(4, 3), message(5, string(12, 'run'))), index: 1 };
+        const rows = [running];
+        const source = { maxIndex: async () => rows.at(-1)!.index, read: async (from: number) => rows.filter(row => row.index >= from),
+            readIndices: async (indices: readonly number[]) => rows.filter(row => indices.includes(row.index)), close() {} };
+        const cursor = new AgyTranscriptCursor(source, 0);
+        await cursor.refresh(); expect(cursor.settled).toBe(false);
+        rows.push({ ...response, executionId: 'other' });
+        await cursor.refresh(); expect(cursor.settled).toBe(false);
+        rows[1] = { ...response, terminal: false, status: 8 };
+        await cursor.refresh(); expect(cursor.settled).toBe(false);
+        rows[1] = response;
+        await cursor.refresh(); expect(cursor.settled).toBe(true);
+        for (const status of [1, 9, 11]) {
+            rows[0] = { ...running, status };
+            await cursor.refresh(); expect(cursor.settled).toBe(false);
+        }
+    });
+
+    it('does not rescan a long trajectory because an early daemon is still running', async () => {
+        const base = decode(number(1, 15), number(4, 3));
+        const rows = Array.from({ length: 1_025 }, (_, index) => ({ ...base, index }));
+        rows[1] = { ...rows[1]!, type: 132, status: 2, terminal: false,
+            tool: { id: 'early', name: 'run_command', input: { IsDaemon: true }, summary: '', output: '' } };
+        const read = vi.fn(async (from: number) => rows.slice(from, from + 512));
+        const readIndices = vi.fn(async (indices: readonly number[]) => rows.filter(row => indices.includes(row.index)));
+        const cursor = new AgyTranscriptCursor({ maxIndex: async () => rows.length - 1, read, readIndices, close() {} }, 0);
+        await cursor.refresh();
+        expect(read.mock.calls.map(([from]) => from)).toEqual([0, 512, 1024]);
+        read.mockClear();
+        await cursor.refresh();
+        expect(read).toHaveBeenCalledExactlyOnceWith(1024);
+        expect(readIndices).toHaveBeenCalledExactlyOnceWith([1]);
+        rows[1] = { ...rows[1]!, status: 3, terminal: true };
+        await cursor.refresh();
+        expect(cursor.steps.get(1)?.terminal).toBe(true);
+        readIndices.mockClear();
+        await cursor.refresh();
+        expect(readIndices).not.toHaveBeenCalled();
+        cursor.prune();
+        expect([...cursor.steps.keys()]).toEqual([1024]);
+    });
+
+    it('tracks quiet time from mutations, including terminal and opaque payload changes', async () => {
+        let now = 1_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+            const rows = [{ ...decode(number(1, 15), number(4, 3)), index: 0 }];
+            const cursor = new AgyTranscriptCursor({ maxIndex: async () => 0, read: async () => rows, readIndices: async () => [], close() {} }, 0);
+            await cursor.refresh();
+            const revision = cursor.revision;
+            now = 2_000;
+            await cursor.refresh(); expect(cursor.lastChangedAt).toBe(1_000); expect(cursor.revision).toBe(revision);
+            rows[0] = { ...rows[0]!, revision: 'opaque-field-changed' };
+            await cursor.refresh(); expect(cursor.lastChangedAt).toBe(2_000); expect(cursor.revision).toBe(revision + 1);
+        } finally { clock.mockRestore(); }
+    });
+
+    it('rejects rewinds and missing unfinished rows instead of silently confirming delivery', async () => {
+        const rows = [
+            { ...decode(number(1, 132), number(4, 2)), index: 0 },
+            { ...decode(number(1, 15), number(4, 3)), index: 1 },
+        ];
+        const source = { maxIndex: async () => rows.at(-1)?.index ?? -1,
+            read: async (from: number) => rows.filter(row => row.index >= from),
+            readIndices: async (indices: readonly number[]) => rows.filter(row => indices.includes(row.index)), close() {} };
+        const cursor = new AgyTranscriptCursor(source, 0);
+        await cursor.refresh();
+        rows.shift();
+        await expect(cursor.refresh()).rejects.toThrow('removed unfinished');
+        rows.pop();
+        await expect(cursor.refresh()).rejects.toThrow('rewound');
+    });
+
+    it('opens the real SQLite store only after initialization commits and closes failed handles', () => {
+        const directory = mkdtempSync(join(tmpdir(), 'hapi-agy-transcript-'));
+        try {
+            const source = `
+                import { Database } from 'bun:sqlite';
+                import { AgyTranscript, isAgyTranscriptInitializing } from './src/agy/pty/transcript.ts';
+                const directory = ${JSON.stringify(directory)};
+                const id = '42c2e6b6-efca-4b44-85bb-746e6ef993ad';
+                const transcript = new AgyTranscript(id, directory);
+                let retries = 0;
+                async function initializing() {
+                    try { await transcript.maxIndex(); throw new Error('Unexpected successful open'); }
+                    catch (error) { if (!isAgyTranscriptInitializing(error)) throw error; retries++; }
+                }
+                await initializing();
+                const writer = new Database(directory + '/' + id + '.db');
+                writer.exec('PRAGMA journal_mode=DELETE');
+                await initializing();
+                writer.exec('CREATE TABLE trajectory_meta (cascade_id TEXT)');
+                await initializing();
+                writer.exec('INSERT INTO trajectory_meta VALUES (NULL)');
+                await initializing();
+                writer.query('UPDATE trajectory_meta SET cascade_id = ?').run(id);
+                await initializing();
+                writer.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)');
+                writer.exec('BEGIN EXCLUSIVE');
+                await initializing();
+                writer.exec('COMMIT');
+                writer.exec("WITH RECURSIVE n(idx) AS (SELECT 0 UNION ALL SELECT idx + 1 FROM n WHERE idx < 600) INSERT INTO steps SELECT idx, 15, 3, 0, X'' FROM n");
+                const lastIndex = await transcript.maxIndex();
+                const points = await transcript.readIndices(Array.from({ length: 300 }, (_, index) => index * 2));
+                transcript.close();
+                writer.query('UPDATE trajectory_meta SET cascade_id = ?').run('11111111-1111-4111-8111-111111111111');
+                let identityRejected = false;
+                try { await transcript.open(); } catch (error) { identityRejected = !isAgyTranscriptInitializing(error); }
+                writer.query('UPDATE trajectory_meta SET cascade_id = ?').run(id);
+                const reopened = await transcript.maxIndex();
+                transcript.close(); writer.close();
+                console.log(JSON.stringify({ retries, lastIndex, points: points.length, lastPoint: points.at(-1).index, identityRejected, reopened }));
+            `;
+            const child = spawnSync('bun', ['--eval', source], { cwd: process.cwd(), encoding: 'utf8', timeout: 15_000 });
+            expect(child.error, child.stderr).toBeUndefined();
+            expect(child.status, child.stderr).toBe(0);
+            expect(JSON.parse(child.stdout)).toEqual({ retries: 6, lastIndex: 600, points: 300, lastPoint: 598, identityRejected: true, reopened: 600 });
+        } finally { rmSync(directory, { recursive: true, force: true }); }
     });
 });

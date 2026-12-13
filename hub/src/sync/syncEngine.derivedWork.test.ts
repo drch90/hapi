@@ -45,6 +45,23 @@ function tick(engine: SyncEngine): void {
 }
 
 describe('sync engine derived tool work sweep', () => {
+    it('does not reactivate an idle agy session after its daemon is handed off from the foreground', () => {
+        const store = new Store(':memory:')
+        const { engine, events } = createEngine(store)
+        try {
+            const session = engine.getOrCreateSession('agy-daemon-sweep', { path: '/tmp', host: 'localhost', flavor: 'agy' }, null, 'default')
+            engine.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: true })
+            store.messages.upsertToolCallMessage(session.id, acpToolCall('native-daemon'), 'native-daemon')
+            store.messages.upsertToolCallMessage(session.id, { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE,
+                data: { type: 'tool-call', callId: 'native-daemon', name: 'Bash', status: 'completed' } } }, 'native-daemon')
+            store.messages.addMessage(session.id, acpToolCallResult('native-daemon'))
+            engine.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: false })
+            for (let index = 0; index < 3; index++) tick(engine)
+            expect(engine.getSession(session.id)?.derivedToolWork ?? false).toBe(false)
+            expect(derivedWorkPatches(events, session.id)).not.toContain(true)
+        } finally { engine.stop(); store.close() }
+    })
+
     it('derives open tool work for a connected non-thinking session and clears it when the call settles', () => {
         const store = new Store(':memory:')
         const { engine, events } = createEngine(store)

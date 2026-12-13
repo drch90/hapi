@@ -44,6 +44,7 @@ export interface AgyProcess {
     readonly nativeStatus: AgyNativeStatus | null;
     start(options?: { preloadPeerTools?: boolean }): Promise<void>;
     refreshStatus(): Promise<void>;
+    confirmIdle(): void;
     setMode(mode: PermissionMode): Promise<void>;
     submit(text: string, steer: boolean, beforeSubmit: () => Promise<void>): Promise<void>;
     compact(): Promise<string>;
@@ -161,7 +162,7 @@ export class NativeAgyProcess implements AgyProcess {
     private status: AgyNativeStatus | null = null;
     private readonly recordQuotas = createAgyQuotaRecorder();
     private quotaStatusMtimeMs = 0;
-    private promptBusy = false;
+    private pasteState: { busy: boolean; statusMtime: number } | null = null;
     failure: Error | null = null;
     sessionId: string | null;
     model: string | null = null;
@@ -175,11 +176,30 @@ export class NativeAgyProcess implements AgyProcess {
     get revision(): number { return this.screen.revision; }
     get nativeStatus(): AgyNativeStatus | null { return this.status; }
 
+    /** The driver calls this only after a quiet terminal SQLite response. */
+    confirmIdle(): void {
+        if (!this.closed && !this.failure && this.state.kind === 'prompt' && this.state.editor === ''
+            && this.status !== null && isAgyStatusReadyForInput(this.status)) {
+            this.state.busy = false;
+            this.changed();
+        }
+    }
+
     get permissionPending(): boolean {
         return this.sessionId !== null && this.status?.conversationId === this.sessionId && this.status.permissionPending;
     }
 
     private changed(): void { for (const listener of [...this.listeners]) listener(); }
+
+    private updateEditingBusy(statusMtime = this.quotaStatusMtimeMs): void {
+        if (this.state.kind !== 'prompt' || !this.state.editing) return;
+        // Hidden footer hints are ambiguous only during the current paste.
+        // A fresh idle hook can end a turn while guidance is being pasted;
+        // an old busy paint must not stick after that paste has finished.
+        const paste = this.pasteState;
+        if (paste && statusMtime === paste.statusMtime) this.state.busy = paste.busy;
+        else this.state.busy = this.status !== null && !isAgyStatusReadyForInput(this.status);
+    }
 
     private check(): void {
         if (this.closed) throw new Error('Antigravity process stopped');
@@ -243,6 +263,7 @@ export class NativeAgyProcess implements AgyProcess {
             this.recordQuotas(status.quotas, modifiedAt);
             this.quotaStatusMtimeMs = modifiedAt;
         }
+        this.updateEditingBusy(modifiedAt);
     }
 
     async start(options: { preloadPeerTools?: boolean } = {}): Promise<void> {
@@ -261,10 +282,7 @@ export class NativeAgyProcess implements AgyProcess {
                 if (this.closed) return;
                 this.screen.write(data);
                 this.state = readAgyTerminalState(this.screen);
-                if (this.state.kind === 'prompt') {
-                    if (this.state.editing) this.state.busy = this.promptBusy;
-                    else this.promptBusy = this.state.busy;
-                }
+                this.updateEditingBusy();
                 for (const reply of this.screen.takeResponses()) this.pty.write(reply);
                 this.changed();
             },
@@ -382,6 +400,7 @@ export class NativeAgyProcess implements AgyProcess {
         if (!ready()) throw new Error('Antigravity input changed before submission');
         const before = this.revision;
         let entered = false;
+        this.pasteState = { busy: steer, statusMtime: this.quotaStatusMtimeMs };
         try {
             this.write(`\x1b[200~${input}\x1b[201~`);
             await this.until(() => this.revision > before && (this.state.kind === 'prompt' || command && this.state.kind === 'command')
@@ -394,12 +413,34 @@ export class NativeAgyProcess implements AgyProcess {
             entered = true;
             this.write('\r');
         } catch (error) {
-            // Never retry the paste: if Enter is uncertain, the caller holds
-            // the queue row for explicit user resolution. Closing also clears
-            // an unsubmitted editor so a later key cannot send it by accident.
+            if (!entered && !this.failure && this.state.kind === 'prompt') {
+                // A turn can finish between paste and Enter. Clear only a
+                // confirmed prompt editor, and confirm the clear before reuse.
+                // If native cannot clear it, retirement remains the safe path.
+                let cleared = false;
+                try {
+                    if (this.state.editor !== '') {
+                        const revision = this.revision;
+                        this.write('\x15'); // Native Ctrl+U: clear input, never submit.
+                        await this.until(() => this.revision > revision && this.state.kind === 'prompt' && this.state.editor === '',
+                            1_000, 'Antigravity did not clear the unsubmitted message');
+                    }
+                    cleared = this.state.kind === 'prompt' && this.state.editor === '';
+                } catch (clearError) {
+                    logger.debug('[agy] Unsubmitted input clear failed', { error: String(clearError) });
+                }
+                if (cleared) {
+                    logger.debug('[agy] PTY input rejected', { event: 'paste-rejected-before-enter', steer, cleared: true });
+                    throw error;
+                }
+            }
+            // Enter may have reached native: never replay it automatically.
             this.failure = entered ? new AgyIndeterminateDeliveryError(String(error)) : error instanceof Error ? error : new Error(String(error));
             this.changed();
             throw this.failure;
+        } finally {
+            this.pasteState = null;
+            this.updateEditingBusy();
         }
     }
 

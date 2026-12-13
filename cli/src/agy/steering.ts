@@ -2,6 +2,7 @@ import { AgyIndeterminateDeliveryError } from './pty/delivery';
 import type { QueueReservation } from '@/utils/MessageQueue2';
 import type { AgySession } from './session';
 import type { AgyMode } from './types';
+import { logger } from '@/ui/logger';
 
 export type AgySteerResult = { steered: boolean; error?: string };
 export type AgySteerTarget = {
@@ -45,9 +46,9 @@ export class AgySteering {
         if (echo !== delivery.text) return;
         delivery.received = true;
         this.receipt = null;
-        if (this.session.queue.commitReservation(delivery.reservation)) {
-            this.session.client.emitMessagesConsumed([delivery.localId], { steered: true });
-        }
+        // A queue reset cannot undo an already confirmed native input.
+        this.session.queue.commitReservation(delivery.reservation);
+        this.session.client.emitMessagesConsumed([delivery.localId], { steered: true, clearQueuedThinkingGrace: true });
     }
 
     steer(localId: string): Promise<AgySteerResult> {
@@ -86,17 +87,22 @@ export class AgySteering {
 
     private async restore(delivery: Delivery): Promise<void> {
         if (delivery.received) return;
-        if (delivery.reservation.state === 'dispatching'
-            && await this.session.client.setSteerDeliveryState([delivery.localId], 'queued')) {
-            if (!this.session.queue.restoreReservation(delivery.reservation)) this.hold(delivery);
-        } else this.hold(delivery);
+        if (delivery.reservation.state !== 'dispatching') return;
+        let persisted = false;
+        try { persisted = await this.session.client.setSteerDeliveryState([delivery.localId], 'queued'); }
+        catch (error) { logger.debug('[agy] Steer restore state deferred', { localId: delivery.localId, error: String(error) }); }
+        // This path is used only before Enter. A lost hub ACK cannot make
+        // unwritten input ambiguous or prevent returning it to the local FIFO.
+        this.session.queue.restoreReservation(delivery.reservation);
+        if (!persisted) logger.debug('[agy] Steer restored before native submission', { localId: delivery.localId });
     }
 
     private async dispatch(delivery: Delivery, respond: (result: AgySteerResult) => void): Promise<void> {
+        let dispatched = false;
         try {
             if (!await this.session.client.setSteerDeliveryState([delivery.localId], 'dispatching')) {
-                this.hold(delivery);
-                respond({ steered: false, error: 'Could not confirm steer delivery state; retry explicitly' });
+                await this.restore(delivery);
+                respond({ steered: false, error: 'Could not confirm steer delivery state; message remains queued' });
                 return;
             }
             if (this.target !== delivery.target || !delivery.target.isActive() || delivery.reservation.state !== 'dispatching') {
@@ -108,13 +114,14 @@ export class AgySteering {
             const request = delivery.target.send(delivery.text);
             void request.completed.catch(() => {});
             await request.dispatched;
+            dispatched = true;
             // Dispatch can be quick while a tool delays the native receipt. Keep
             // the durable row pending until a native receipt arrives.
             respond({ steered: true });
             await request.completed;
             this.hold(delivery);
         } catch (error) {
-            if (error instanceof AgyIndeterminateDeliveryError) this.hold(delivery);
+            if (error instanceof AgyIndeterminateDeliveryError || dispatched) this.hold(delivery);
             else {
                 try { await this.restore(delivery); } catch { this.hold(delivery); }
             }

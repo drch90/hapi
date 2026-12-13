@@ -524,8 +524,8 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         }
 
         // Only drop the queued-thinking grace when the CLI explicitly opts in
-        // (synchronous handlers like slash commands that will never send
-        // their own `thinking=true` keepalive). Normal queue drains still
+        // (synchronous handlers or durable native receipts whose turn already
+        // started). Normal queue drains still
         // need the grace so the spinner doesn't flicker between the queue
         // shift and `backend.prompt` start.
         if (data.clearQueuedThinkingGrace === true) {

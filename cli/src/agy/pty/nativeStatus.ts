@@ -88,7 +88,7 @@ export function matchesAgyStatusModel(status: AgyNativeStatus, names: readonly s
 }
 
 export function isAgyStatusReadyForInput(status: AgyNativeStatus): boolean {
-    // A completed Plan can remain "reviewing" while it waits for the user's
-    // next message. The native input prompt must also be confirmed by the TUI.
+    // A completed Plan can remain "reviewing" while it waits for input. The
+    // driver combines this hook with the TUI and durable trajectory evidence.
     return !status.permissionPending && (status.state === 'idle' || status.state === 'reviewing');
 }

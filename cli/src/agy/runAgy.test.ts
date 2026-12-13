@@ -321,6 +321,18 @@ describe('runAgy model and effort config', () => {
         await runAgy({ model: 'gemini-4-argon-medium', workingDirectory: '/tmp' })
     })
 
+    it('preserves in-flight cancel results from a batch awaiting native receipt', async () => {
+        mocks.loop.mockImplementation(async ({ messageQueue }: { messageQueue: MessageQueue2<AgyMode> }) => {
+            mocks.onUserMessage.mock.calls[0]![0]({ content: { text: 'native input' } }, 'one')
+            const batch = await messageQueue.waitForDeferredBatch()
+            expect(mocks.onCancelQueuedMessage.mock.calls[0]![0]('one')).toBe('in-flight')
+            expect(mocks.consumed).not.toHaveBeenCalled()
+            messageQueue.releaseBatch(batch!)
+            expect(mocks.onCancelQueuedMessage.mock.calls[0]![0]('one')).toBe(false)
+        })
+        await runAgy({ workingDirectory: '/tmp' })
+    })
+
     it('keeps @path refs in queued message text for stream-json/restore while carrying inline imageAttachments in mode', async () => {
         mocks.loop.mockImplementation(async ({ messageQueue }: { messageQueue: MessageQueue2<AgyMode> }) => {
             const send = mocks.onUserMessage.mock.calls[0]![0]

@@ -19,6 +19,7 @@ function source(rows: AgyNativeStep[]) {
     return {
         maxIndex: vi.fn(async () => rows.at(-1)?.index ?? -1),
         read: vi.fn(async (from: number) => rows.filter(row => row.index >= from).slice(0, 512)),
+        readIndices: vi.fn(async (indices: readonly number[]) => rows.filter(row => indices.includes(row.index))),
         close: vi.fn()
     }
 }

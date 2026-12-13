@@ -131,6 +131,22 @@ describe('getLiveToolWork', () => {
         store.close()
     })
 
+    it('keeps native agy background handoff closed through later output and the eventual real result', () => {
+        const store = makeStore()
+        const session = store.sessions.getOrCreateSession('agy-background-work', { path: '/tmp', flavor: 'agy' }, null, 'default')
+        try {
+            store.messages.upsertToolCallMessage(session.id, toolCallContent('native-daemon', { name: 'Bash',
+                input: { command: 'node server.mjs', IsDaemon: true }, status: 'in_progress' }), 'native-daemon')
+            expect(store.messages.getLiveToolWork(session.id)).toBe(true)
+            store.messages.upsertToolCallMessage(session.id, toolCallContent('native-daemon', { status: 'completed' }), 'native-daemon')
+            store.messages.addMessage(session.id, toolCallResultContent('native-daemon', { stdout: 'Running in the background. The result appears when agy reports it.' }))
+            store.messages.addMessage(session.id, agentMessageContent('The server is available'))
+            expect(store.messages.getLiveToolWork(session.id)).toBe(false)
+            store.messages.addMessage(session.id, toolCallResultContent('native-daemon', 'Server stopped with exit code 0'))
+            expect(store.messages.getLiveToolWork(session.id)).toBe(false)
+        } finally { store.close() }
+    })
+
     it('reports open claude tool_use pairs until the matching tool_result lands', () => {
         const store = makeStore()
         const session = makeSession(store, 'live-work-claude-open')

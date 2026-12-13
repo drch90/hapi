@@ -1447,11 +1447,16 @@ if (isReconnect) {
             copilotAgentMode?: import('@hapi/protocol').CopilotAgentMode
         }
     ): void {
+        const previous = this.latestKeepAlive
         this.latestKeepAlive = { thinking, mode, ...(runtime ?? {}) }
         if (this.state !== 'active' || !this.socket.connected) {
             return
         }
-        this.socket.volatile.emit('session-alive', {
+        // A dropped turn-start leaves the hub's queued-thinking grace intact;
+        // a dropped turn-end leaves the spinner on until another heartbeat.
+        // Send transitions reliably, keeping identical periodic ticks volatile.
+        const socket = JSON.stringify(previous) === JSON.stringify(this.latestKeepAlive) ? this.socket.volatile : this.socket
+        socket.emit('session-alive', {
             sid: this.sessionId,
             time: Date.now(),
             ...this.latestKeepAlive
@@ -1471,11 +1476,9 @@ if (isReconnect) {
     emitMessagesConsumed(localIds: string[], options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean }): void {
         if (localIds.length === 0) return
         // `clearQueuedThinkingGrace` is an opt-in signal for the hub to drop
-        // the 15s queued-thinking grace immediately. Only synchronous handlers
-        // that will never call `onThinkingChange(true)` (slash commands handled
-        // inside `onUserMessage`) should set it — normal queue drains still
-        // need the grace so the spinner doesn't flicker between drain and
-        // backend.prompt start.
+        // the 15s queued-thinking grace immediately. Synchronous handlers and
+        // durable native input receipts have no dequeue-to-start gap. Ordinary
+        // queue drains still need the grace until backend.prompt starts.
         const payload: {
             sid: string
             localIds: string[]
@@ -1491,7 +1494,15 @@ if (isReconnect) {
         if (options?.steered) {
             payload.steered = true
         }
-        this.emitOrQueue(() => this.socket.emit('messages-consumed', payload))
+        this.emitOrQueue(() => {
+            this.socket.emit('messages-consumed', payload)
+            // On reconnect the turn can already be over: its start was offline
+            // and only the latest idle runtime is replayed. Send idle after the
+            // queued ACK so grace removal takes effect without another 10s tick.
+            if (payload.clearQueuedThinkingGrace && this.latestKeepAlive?.thinking === false) {
+                this.socket.emit('session-alive', { sid: this.sessionId, time: Date.now(), ...this.latestKeepAlive })
+            }
+        })
     }
 
     /** Persist the durable pre-dispatch/restore state with a hub ACK. */

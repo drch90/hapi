@@ -794,9 +794,11 @@ export class SessionCache {
      * commands intercepted in `onUserMessage`) never call onThinkingChange and
      * would otherwise leave the spinner stuck for the full grace window. The
      * messages-consumed socket event signals the CLI has finished its
-     * synchronous handling, so it's safe to drop the grace.
+     * synchronous handling, or durable native admission, so it's safe to drop
+     * the grace once there are no other immediate prompts waiting to start.
      */
     clearQueuedThinkingGrace(sessionId: string): void {
+        if (this.store.messages.getImmediateQueuedLocalMessages(sessionId).length > 0) return
         this.pendingThinkingUntilBySessionId.delete(sessionId)
     }
 

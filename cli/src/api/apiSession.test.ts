@@ -16,6 +16,7 @@ const socketHarness = vi.hoisted(() => ({
         connectCalls: number
         connectImmediately: boolean
         emitted: Array<{ event: string; args: unknown[] }>
+        volatileEmitted: Array<{ event: string; args: unknown[] }>
         listeners: Map<string, Array<(...args: any[]) => void>>
         trigger: (event: string, ...args: any[]) => void
         triggerConnect: () => void
@@ -37,6 +38,7 @@ vi.mock('socket.io-client', () => ({
             connectCalls: 0,
             connectImmediately: true,
             emitted: [] as Array<{ event: string; args: unknown[] }>,
+            volatileEmitted: [],
             listeners: new Map<string, Array<(...args: any[]) => void>>(),
             trigger: () => {},
             triggerConnect: () => {},
@@ -108,7 +110,12 @@ vi.mock('socket.io-client', () => ({
             }
         }
         Object.assign(socket, {
-            volatile: socket,
+            volatile: {
+                emit: (event: string, ...args: unknown[]) => {
+                    state.volatileEmitted.push({ event, args })
+                    return socket.emit(event, ...args)
+                }
+            },
             io: { opts: { reconnection: true } }
         })
         socketHarness.sockets.push(state)
@@ -2084,6 +2091,62 @@ describe('explicit title action metadata refresh', () => {
 })
 
 describe('ApiSessionClient runtime heartbeat', () => {
+    it('sends turn and runtime transitions reliably while keeping identical periodic heartbeats volatile', () => {
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets.at(-1)!
+        socket.emitted.length = 0
+        socket.volatileEmitted.length = 0
+        try {
+            client.keepAlive(false, 'remote', { permissionMode: 'default' })
+            client.keepAlive(false, 'remote', { permissionMode: 'default' })
+            client.keepAlive(true, 'remote', { permissionMode: 'default' })
+            client.keepAlive(true, 'remote', { permissionMode: 'default' })
+            client.keepAlive(false, 'remote', { permissionMode: 'default' })
+            client.keepAlive(false, 'local', { permissionMode: 'default' })
+            client.keepAlive(false, 'local', { permissionMode: 'plan' })
+            expect(socket.emitted.filter(event => event.event === 'session-alive')).toHaveLength(7)
+            expect(socket.volatileEmitted.map(event => event.args[0])).toEqual([
+                expect.objectContaining({ thinking: false, mode: 'remote' }),
+                expect.objectContaining({ thinking: true, mode: 'remote' })
+            ])
+        } finally { client.close() }
+    })
+
+    it('sends both boundaries of a short turn reliably and resends idle after a durable consumed ACK', () => {
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets.at(-1)!
+        socket.emitted.length = 0; socket.volatileEmitted.length = 0
+        try {
+            client.keepAlive(true, 'remote')
+            client.keepAlive(false, 'remote')
+            client.emitMessagesConsumed(['native-input'], { clearQueuedThinkingGrace: true })
+            expect(socket.emitted.map(event => event.event)).toEqual(['session-alive', 'session-alive', 'messages-consumed', 'session-alive'])
+            expect(socket.emitted.at(-1)?.args[0]).toMatchObject({ thinking: false })
+            expect(socket.volatileEmitted).toEqual([])
+        } finally { client.close() }
+    })
+
+    it('replays only the latest offline thinking state and applies idle after an offline receipt is flushed', () => {
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets.at(-1)!
+        const internals = client as unknown as { state: string; pendingOutboundEvents: Array<{ emit(): void }> }
+        socket.connected = false; socket.emitted.length = 0
+        try {
+            internals.state = 'pending'
+            client.keepAlive(true, 'remote')
+            client.emitMessagesConsumed(['native-input'], { clearQueuedThinkingGrace: true })
+            client.keepAlive(false, 'remote')
+            expect(socket.emitted).toEqual([])
+            internals.state = 'active'
+            socket.triggerConnect()
+            for (const event of internals.pendingOutboundEvents.splice(0)) event.emit()
+            const events = socket.emitted.filter(event => ['session-alive', 'messages-consumed'].includes(event.event))
+            expect(events.map(event => event.event)).toEqual(['session-alive', 'messages-consumed', 'session-alive'])
+            expect(events[0]?.args[0]).toMatchObject({ thinking: false })
+            expect(events[2]?.args[0]).toMatchObject({ thinking: false })
+        } finally { client.close() }
+    })
+
     it('replays the latest runtime when the socket connects (#2053)', () => {
         const client = new ApiSessionClient('token', createSession())
         const socket = socketHarness.sockets.at(-1)!

@@ -6,7 +6,8 @@ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import type { AgentState } from '@/api/types';
 import type { AgyMode } from '../types';
 import { AgyPeerCatalogError, type AgyPermissionDecision, type AgyProcess } from './nativeProcess';
-import type { AgyNativeStep } from './transcript';
+import { AgyTranscriptInitializingError, type AgyNativeStep } from './transcript';
+import { logger } from '@/ui/logger';
 import type { AgyTerminalState } from './terminalState';
 import { AgyIndeterminateDeliveryError } from './delivery';
 import { parseAgyNativeStatus } from './nativeStatus';
@@ -25,6 +26,7 @@ class MemoryTranscript {
     rows: AgyNativeStep[] = [];
     maxIndex = vi.fn(async () => this.rows.at(-1)?.index ?? -1);
     read = vi.fn(async (from: number) => this.rows.filter(row => row.index >= from).slice(0, 512));
+    readIndices = vi.fn(async (indices: readonly number[]) => this.rows.filter(row => indices.includes(row.index)));
     latestExecutionFailure = vi.fn(async (): Promise<{ executionId: string; lastStepIndex: number } | null> => null);
     close = vi.fn();
     append(data: Partial<AgyNativeStep>) { const row = step(this.rows.length, data); this.rows.push(row); return row.index; }
@@ -41,6 +43,7 @@ class FakeProcess implements AgyProcess {
     readonly inputs: Array<{ text: string; steer: boolean }> = [];
     readonly start = vi.fn(async () => {});
     readonly refreshStatus = vi.fn(async () => {});
+    readonly confirmIdle = vi.fn(() => { if (this.state.kind === 'prompt' && this.state.editor === '') this.state.busy = false; });
     readonly compact = vi.fn(async () => 'Conversation compacted.');
     readonly close = vi.fn(async () => { this.failure = new Error('Native stopped'); });
     readonly waitForChange = async () => sleep();
@@ -96,6 +99,370 @@ afterEach(async () => {
 });
 
 describe('Antigravity native driver', () => {
+    it('keeps dequeued batch IDs in flight until durable receipt or final delivery classification', async () => {
+        const h = harness();
+        h.queue.push('first', MODE, 'one'); h.queue.push('second', MODE, 'two');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        expect(h.queue.cancelByLocalId('one')).toBe('in-flight');
+        expect(h.queue.cancelByLocalId('two')).toBe('in-flight');
+        expect(h.client.emitMessagesConsumed).not.toHaveBeenCalled();
+        h.acknowledge('first\nsecond'); h.finish();
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['one', 'two'], { clearQueuedThinkingGrace: true });
+        expect(h.queue.cancelByLocalId('one')).not.toBe('in-flight');
+    });
+
+    it('confirms multiline attachment input from its reconstructed native receipt without replacing the process', async () => {
+        const h = harness();
+        const prompt = '@/tmp/image.png\n\nExplain\tthis  image  \n  in detail\n';
+        h.queue.push(prompt, MODE, 'image');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        h.transcript.append({ type: 14, userText: 'Explain this image\nin detail',
+            userTextWithMentions: '@/tmp/image.png\n\nExplain this image\nin detail' });
+        h.finish('Here is the explanation');
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['image'], { clearQueuedThinkingGrace: true });
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+    });
+
+    it('uses a unique new USER_INPUT and associated execution to confirm a transformed paste', async () => {
+        const logs = vi.spyOn(logger, 'debug');
+        const h = harness();
+        h.queue.push('@/tmp/attachment.png\n\nAnalyze the file', MODE, 'file');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        h.transcript.append({ type: 14, userText: 'Analyze the file' });
+        h.finish('Analysis complete');
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['file'], { clearQueuedThinkingGrace: true });
+        expect(logs).toHaveBeenCalledWith('[agy] PTY turn', expect.objectContaining({ event: 'receipt-fallback', evidence: 'planner-response' }));
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+    });
+
+    it('waits briefly for an execution-only receipt and does not wait for the 30 second delivery timeout', async () => {
+        const h = harness(); h.queue.push('pasted input', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        h.transcript.append({ type: 14, userText: '[Pasted text]' });
+        await sleep(30);
+        expect(h.client.emitMessagesConsumed).not.toHaveBeenCalled();
+        await waitFor(() => expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['one'], { clearQueuedThinkingGrace: true }));
+        expect(h.session.thinking).toBe(true);
+        h.finish(); await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+    });
+
+    it.each(['multiple', 'missing', 'invalidated', 'other-execution'] as const)('keeps %s native receipt evidence indeterminate without replay', async kind => {
+        const h = harness(); h.queue.push('submitted prompt', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        if (kind !== 'missing') h.transcript.append({ type: 14, userText: 'transformed input',
+            ...(kind === 'invalidated' ? { invalidated: true, status: 4, failed: true } : {}) });
+        if (kind === 'multiple') h.transcript.append({ type: 14, userText: 'another input' });
+        h.transcript.append({ text: 'Output is not itself an input receipt', ...(kind === 'other-execution' ? { executionId: 'other' } : {}) });
+        h.natives[0]!.state.busy = false;
+        await sleep(30);
+        expect(h.client.emitMessagesConsumed).not.toHaveBeenCalled();
+        const now = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 31_000);
+        try { await waitFor(() => expect(h.client.emitSteerIndeterminate).toHaveBeenCalledWith(['one'])); }
+        finally { clock.mockRestore(); }
+        expect(h.client.emitMessagesConsumed).not.toHaveBeenCalled();
+        expect(h.natives[0]!.submit).toHaveBeenCalledOnce();
+        expect(h.client.sendSessionEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'abort-restore' }));
+        expect(h.queue.cancelByLocalId('one')).not.toBe('in-flight');
+    });
+
+    it('rechecks the DB before declaring an Enter failure indeterminate and keeps a recovered process', async () => {
+        const h = harness();
+        await waitFor(() => expect(h.client.emitSessionReady).toHaveBeenCalledOnce());
+        h.natives[0]!.submit.mockImplementationOnce(async (text, steer, before) => {
+            await before();
+            h.natives[0]!.inputs.push({ text, steer });
+            h.acknowledge(text); h.finish('The native execution completed');
+            throw new AgyIndeterminateDeliveryError('The Enter write could not be confirmed');
+        });
+        h.queue.push('work', MODE, 'one');
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['one'], { clearQueuedThinkingGrace: true });
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+        expect(h.client.sendSessionEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }));
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+        expect(h.natives[0]!.submit).toHaveBeenCalledOnce();
+    });
+
+    it('retries SQLITE_BUSY during final receipt review before classifying an Enter error', async () => {
+        const h = harness(); await waitFor(() => expect(h.client.emitSessionReady).toHaveBeenCalledOnce());
+        h.natives[0]!.submit.mockImplementationOnce(async (text, steer, before) => {
+            await before(); h.natives[0]!.inputs.push({ text, steer }); h.acknowledge(text); h.finish();
+            h.transcript.read.mockRejectedValueOnce(new Error('SQLITE_BUSY: database is locked'))
+                .mockRejectedValueOnce(new Error('SQLITE_BUSY: database is locked'));
+            throw new AgyIndeterminateDeliveryError('Enter result unknown');
+        });
+        h.queue.push('work', MODE, 'one');
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['one'], { clearQueuedThinkingGrace: true });
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+    });
+
+    it('does not use stale terminal rows to preserve a process after final DB verification fails', async () => {
+        const h = harness(); h.queue.push('work', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('work');
+        h.transcript.append({ text: 'Already emitted final response' });
+        await waitFor(() => expect(h.client.sendAgySessionMessage).toHaveBeenCalled());
+        h.natives[0]!.state.busy = false;
+        h.transcript.read.mockRejectedValue(new Error('Unsupported Antigravity step format'));
+        const now = Date.now(); const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 5_000);
+        try { await waitFor(() => expect(h.natives[0]!.close).toHaveBeenCalled()); }
+        finally { clock.mockRestore(); }
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+    });
+
+    it('receives a late durable input during the final read after a hook error', async () => {
+        const h = harness(); h.queue.push('work', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        let failed = false;
+        h.natives[0]!.refreshStatus.mockImplementationOnce(async () => { failed = true; throw new Error('Native hook unavailable'); });
+        h.transcript.read.mockImplementation(async from => {
+            if (failed && h.transcript.rows.length === 0) {
+                h.acknowledge('work'); h.finish('Durable final output');
+            }
+            return h.transcript.rows.filter(row => row.index >= from).slice(0, 512);
+        });
+        await waitFor(() => expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['one'], { clearQueuedThinkingGrace: true }));
+        await waitFor(() => expect(h.session.thinking).toBe(false));
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+        expect(h.natives[0]!.submit).toHaveBeenCalledOnce();
+        expect(h.client.sendAgySessionMessage).toHaveBeenCalledWith(expect.objectContaining({ content: 'Durable final output' }), ID);
+    });
+
+    it.each([
+        new Error('SQLITE_CANTOPEN: unable to open database file'),
+        new Error('SQLITE_BUSY: database is locked'),
+        new Error('no such table: trajectory_meta'),
+        new Error('no such table: steps'),
+        new AgyTranscriptInitializingError('Identity not committed'),
+    ])('retries fresh transcript initialization after submission: %s', async error => {
+        const transcript = new MemoryTranscript();
+        transcript.maxIndex.mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+        const h = harness({ fresh: true, transcript });
+        h.queue.push('first', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        h.acknowledge('first'); h.finish();
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(transcript.close).toHaveBeenCalledTimes(2);
+        expect(h.client.emitSessionReady).toHaveBeenCalledOnce();
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['one'], { clearQueuedThinkingGrace: true });
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+        expect(h.natives[0]!.submit).toHaveBeenCalledOnce();
+    });
+
+    it('stops initialization retries when the native process exits without replaying input', async () => {
+        const transcript = new MemoryTranscript();
+        transcript.maxIndex.mockRejectedValue(new Error('no such table: trajectory_meta'));
+        const h = harness({ fresh: true, transcript }); h.queue.push('first', MODE, 'one');
+        await waitFor(() => expect(transcript.close.mock.calls.length).toBeGreaterThan(1));
+        h.natives[0]!.failure = new Error('Native exited during initialization');
+        await waitFor(() => expect(h.client.emitSteerIndeterminate).toHaveBeenCalledWith(['one']));
+        expect(h.natives[0]!.submit).toHaveBeenCalledOnce();
+        expect(h.client.emitSessionReady).not.toHaveBeenCalled();
+    });
+
+    it.each(['run_command', 'schedule', 'invoke_subagent', 'run_workflow'])('closes foreground %s work while preserving its native background lifetime', async name => {
+        const h = harness(); h.queue.push('start async work', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('start async work');
+        const index = h.transcript.append({ type: 132, status: 2, terminal: false,
+            tool: { id: 'async-call', name, input: { IsDaemon: false, WaitMsBeforeAsync: 1 }, summary: '', output: '' } });
+        h.finish('The work will continue in the background');
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-call', callId: 'async-call', status: 'completed' }));
+        expect(h.transcript.rows[index]?.terminal).toBe(false);
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+        h.transcript.update(index, { status: 3, terminal: true, tool: { ...h.transcript.rows[index]!.tool!, output: 'Actual background result' } });
+        await waitFor(() => expect(h.client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-call-result', callId: 'async-call', output: 'Actual background result' })));
+        expect(h.client.sendAgentMessage.mock.calls.filter(([m]) => m.type === 'tool-call' && m.callId === 'async-call').at(-1)?.[0].status).toBe('completed');
+        expect(h.session.thinking).toBe(false);
+    });
+
+    it.each(['screen', 'hook', 'missing-hook', 'unknown-screen'] as const)('converges a quiet terminal response with only the %s idle signal', async signal => {
+        const logs = vi.spyOn(logger, 'debug');
+        const h = harness(); h.queue.push('work', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('work'); h.finish();
+        const native = h.natives[0]!;
+        if (signal === 'screen') native.nativeStatus = parseAgyNativeStatus('{"agent_state":"working"}');
+        if (signal === 'hook') native.state.busy = true;
+        if (signal === 'missing-hook') native.nativeStatus = null;
+        if (signal === 'unknown-screen') native.state.kind = 'other';
+        await sleep(250); expect(h.readyCount()).toBe(0);
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.session.thinking).toBe(false);
+        expect(logs).toHaveBeenCalledWith('[agy] PTY turn', expect.objectContaining({ event: 'turn-settled', evidence: 'quiet-trajectory' }));
+        expect(native.close).not.toHaveBeenCalled();
+        if (signal === 'hook') {
+            expect(native.confirmIdle).toHaveBeenCalled();
+            h.queue.push('next', MODE, 'two');
+            await waitFor(() => expect(native.inputs).toHaveLength(2)); h.acknowledge('next'); h.finish();
+            await waitFor(() => expect(h.readyCount()).toBe(2));
+        }
+    });
+
+    it('resets the quiet window on terminal updates and never settles a pending approval', async () => {
+        const h = harness(); h.queue.push('work', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('work');
+        const response = h.transcript.append({ text: 'First final snapshot' });
+        await sleep(600); h.transcript.update(response, { text: 'Updated final snapshot' });
+        await sleep(600); expect(h.readyCount()).toBe(0);
+        h.natives[0]!.nativeStatus = parseAgyNativeStatus('{"agent_state":"idle","tool_confirmation_pending":true}');
+        await sleep(600); expect(h.readyCount()).toBe(0); expect(h.session.thinking).toBe(true);
+        h.natives[0]!.nativeStatus = parseAgyNativeStatus('{"agent_state":"idle"}');
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+    });
+
+    it('keeps running when both native idle signals are absent or there is only a completed tool', async () => {
+        const h = harness(); h.queue.push('work', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('work');
+        h.transcript.append({ type: 132, tool: { id: 'done', name: 'write_file', input: {}, summary: '', output: 'done' } });
+        h.natives[0]!.state.busy = false;
+        await sleep(200); expect(h.readyCount()).toBe(0);
+        h.finish(); h.natives[0]!.state.busy = true; h.natives[0]!.nativeStatus = parseAgyNativeStatus('{"agent_state":"working"}');
+        await sleep(1_100); expect(h.readyCount()).toBe(0);
+        h.natives[0]!.state.busy = false; h.natives[0]!.nativeStatus = parseAgyNativeStatus('{"agent_state":"idle"}');
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+    });
+
+    it('does not settle a different execution that finished after the active input receipt', async () => {
+        const h = harness(); h.queue.push('work', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('work');
+        const index = h.transcript.append({ text: 'An unrelated background reply', executionId: 'other-execution' });
+        h.natives[0]!.state.busy = false;
+        await sleep(250); expect(h.readyCount()).toBe(0);
+        h.transcript.update(index, { executionId: 'execution' });
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+    });
+
+    it('does not let ongoing daemon writes hold a turn whose native screen and hook are both idle', async () => {
+        const h = harness(); h.queue.push('start server', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('start server');
+        const index = h.transcript.append({ type: 132, status: 2, terminal: false,
+            tool: { id: 'daemon', name: 'run_command', input: { IsDaemon: true }, summary: '', output: '' } });
+        h.finish('Server is ready');
+        let tick = 0;
+        const updates = setInterval(() => h.transcript.update(index, { tool: { ...h.transcript.rows[index]!.tool!, output: `Log ${tick++}` } }), 10);
+        try { await waitFor(() => expect(h.readyCount()).toBe(1)); }
+        finally { clearInterval(updates); }
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+        expect(h.transcript.rows[index]?.terminal).toBe(false);
+    });
+
+    it('keeps recently submitted guidance pending across the old turn idle paint and follows its new response', async () => {
+        const h = harness(); h.queue.push('original', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('original');
+        await waitFor(() => expect(h.state().steeringActive).toBe(true));
+        h.queue.push('new guidance', MODE, 'guide');
+        expect(await h.session.steerQueuedMessage!('guide')).toEqual({ steered: true });
+        h.finish('Original response');
+        await sleep(400);
+        expect(h.readyCount()).toBe(0); expect(h.session.thinking).toBe(true);
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+        h.acknowledge('new guidance');
+        await waitFor(() => expect(h.client.emitMessagesConsumed).toHaveBeenCalledWith(['guide'], { steered: true, clearQueuedThinkingGrace: true }));
+        await sleep(200); expect(h.readyCount()).toBe(0);
+        h.finish('Guided response'); await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+    });
+
+    it('restores guidance rejected before Enter and delivers it from the queue on the healthy process', async () => {
+        const h = harness(); h.queue.push('original', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('original');
+        await waitFor(() => expect(h.state().steeringActive).toBe(true));
+        h.natives[0]!.submit.mockRejectedValueOnce(new Error('Antigravity input changed while pasting'));
+        h.queue.push('guidance', MODE, 'guide');
+        expect(await h.session.steerQueuedMessage!('guide')).toMatchObject({ steered: false });
+        expect(h.queue.peekByLocalId('guide')).toBeDefined();
+        h.finish('Original response');
+        await waitFor(() => expect(h.natives[0]!.inputs).toHaveLength(2));
+        expect(h.natives[0]!.inputs[1]).toEqual({ text: 'guidance', steer: false });
+        h.acknowledge('guidance'); h.finish(); await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+    });
+
+    it('follows idle SYSTEM_MESSAGE wakeups and holds queued input until the autonomous execution finishes', async () => {
+        const h = harness();
+        await waitFor(() => expect(h.client.emitSessionReady).toHaveBeenCalledOnce());
+        h.transcript.append({ type: 101, systemMessage: 'Background task completed', executionId: 'background' });
+        const index = h.transcript.append({ type: 15, status: 8, terminal: false, text: 'Reading the task result', executionId: 'background' });
+        h.natives[0]!.state.busy = true; h.natives[0]!.nativeStatus = parseAgyNativeStatus('{"agent_state":"working"}');
+        await waitFor(() => expect(h.session.thinking).toBe(true));
+        await waitFor(() => expect(h.client.sendAgySessionMessage).toHaveBeenCalledWith(expect.objectContaining({ content: 'Reading the task result' }), ID));
+        h.queue.push('next prompt', MODE, 'next');
+        await sleep(30); expect(h.natives[0]!.inputs).toHaveLength(0);
+        h.transcript.update(index, { status: 3, terminal: true, text: 'Task result processed' });
+        h.natives[0]!.state.busy = false; h.natives[0]!.nativeStatus = parseAgyNativeStatus('{"agent_state":"idle"}');
+        await waitFor(() => expect(h.natives[0]!.inputs).toHaveLength(1));
+        expect(h.natives[0]!.inputs[0]).toEqual({ text: 'next prompt', steer: false });
+        expect(h.readyCount()).toBe(0); // The dequeued prompt still awaits native receipt.
+        h.acknowledge('next prompt'); h.finish(); await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['next'], { clearQueuedThinkingGrace: true });
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+    });
+
+    it('returns idle after a notification that needs no model response, without injecting input', async () => {
+        const h = harness(); await waitFor(() => expect(h.client.emitSessionReady).toHaveBeenCalledOnce());
+        h.transcript.append({ type: 101, systemMessage: 'Task finished' });
+        await waitFor(() => expect(h.session.thinking).toBe(true));
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.natives[0]!.submit).not.toHaveBeenCalled();
+        expect(h.client.emitMessagesConsumed).not.toHaveBeenCalled();
+        expect(h.client.sendSessionEvent.mock.calls.filter(([event]) => event.type === 'message' && event.message === 'Task finished')).toHaveLength(1);
+    });
+
+    it('does not skip callback output that commits immediately before the new input baseline', async () => {
+        const h = harness(); await waitFor(() => expect(h.client.emitSessionReady).toHaveBeenCalledOnce());
+        h.transcript.maxIndex.mockImplementationOnce(async () => {
+            h.transcript.append({ type: 101, systemMessage: 'Task completed' });
+            h.transcript.append({ text: 'Background result before the new prompt' });
+            return 1;
+        });
+        h.queue.push('new prompt', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        h.acknowledge('new prompt'); h.finish(); await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.client.sendAgySessionMessage).toHaveBeenCalledWith(expect.objectContaining({ content: 'Background result before the new prompt' }), ID);
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['one'], { clearQueuedThinkingGrace: true });
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+    });
+
+    it('reconfirms guidance in the final DB read after its Enter write reports uncertainty', async () => {
+        const h = harness(); h.queue.push('first', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('first');
+        await waitFor(() => expect(h.state().steeringActive).toBe(true));
+        h.natives[0]!.submit.mockImplementationOnce(async (text, steer, before) => {
+            await before(); h.natives[0]!.inputs.push({ text, steer });
+            h.acknowledge(text); h.finish('Steered execution completed');
+            throw new AgyIndeterminateDeliveryError('Enter confirmation lost');
+        });
+        h.queue.push('guidance', MODE, 'guide');
+        expect(await h.session.steerQueuedMessage!('guide')).toEqual({ steered: true });
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledWith(['guide'], { steered: true, clearQueuedThinkingGrace: true });
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+        expect(h.natives[0]!.inputs).toHaveLength(2);
+    });
+
+    it('does not confirm unwritten input from a matching retained history row', async () => {
+        const h = harness(); h.queue.push('previous', MODE, 'previous');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('previous'); h.finish();
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        h.natives[0]!.submit.mockRejectedValueOnce(new Error('Native input is not ready'));
+        h.queue.push('previous', MODE, 'unwritten');
+        await waitFor(() => expect(h.readyCount()).toBe(2));
+        expect(h.client.sendSessionEvent).toHaveBeenCalledWith({ type: 'abort-restore', text: 'previous' });
+        expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+    });
+
     it('keeps the same conversation and delivers queued input once if the native MCP menu is unavailable', async () => {
         let first = true;
         const h = harness({ configure(native) {
@@ -190,7 +557,7 @@ describe('Antigravity native driver', () => {
         } });
         h.queue.pushIsolated('/usage', MODE, 'usage');
         await waitFor(() => expect(h.readyCount()).toBe(1));
-        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['usage']);
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['usage'], { clearQueuedThinkingGrace: true });
         expect(h.natives[0]!.submit).not.toHaveBeenCalled();
         expect(h.client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', message: expect.stringContaining('50.00%') }));
         expect(h.factory).toHaveBeenCalledOnce();
@@ -223,7 +590,7 @@ describe('Antigravity native driver', () => {
         await waitFor(() => expect(h.natives[0]!.inputs).toHaveLength(2));
         expect(h.natives[0]!.compact).toHaveBeenCalledOnce();
         expect(h.natives[0]!.inputs[1]!.text).toBe('next');
-        expect(h.client.emitMessagesConsumed).toHaveBeenCalledWith(['compact']);
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledWith(['compact'], { clearQueuedThinkingGrace: true });
         expect(h.client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', message: 'Conversation compacted.' }));
         h.acknowledge('next'); h.finish();
         await waitFor(() => expect(h.readyCount()).toBe(1));
@@ -280,7 +647,7 @@ describe('Antigravity native driver', () => {
         await waitFor(() => expect(h.readyCount()).toBe(1));
         expect(h.session.sessionId).toBe(ID);
         expect(h.client.emitSessionReady).toHaveBeenCalledOnce();
-        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['first-id']);
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['first-id'], { clearQueuedThinkingGrace: true });
         expect(h.state().steeringActive).toBe(false);
     });
 
@@ -300,7 +667,7 @@ describe('Antigravity native driver', () => {
         await waitFor(() => expect(h.readyCount()).toBe(2));
         expect(h.factory).toHaveBeenCalledOnce();
         expect(h.natives[0]!.setMode).toHaveBeenCalledWith('plan');
-        expect(h.client.emitMessagesConsumed).toHaveBeenLastCalledWith(['two']);
+        expect(h.client.emitMessagesConsumed).toHaveBeenLastCalledWith(['two'], { clearQueuedThinkingGrace: true });
     });
 
     it('keeps following a thinking turn past the receipt deadline after native paste normalization', async () => {
@@ -311,7 +678,7 @@ describe('Antigravity native driver', () => {
         h.acknowledge(prompt.trim());
         const index = h.transcript.append({ type: 15, status: 8, terminal: false, thinking: 'Checking the request' });
         await waitFor(() => expect(h.client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'reasoning', message: 'Checking the request' })));
-        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['one']);
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['one'], { clearQueuedThinkingGrace: true });
 
         const reads = h.transcript.read.mock.calls.length;
         const now = Date.now();
@@ -344,7 +711,7 @@ describe('Antigravity native driver', () => {
         expect(h.natives[0]!.inputs[1]).toEqual({ text: guidance, steer: true });
         expect(h.client.emitMessagesConsumed).not.toHaveBeenCalledWith(['guide'], expect.anything());
         h.acknowledge('say STEERED_DONE');
-        await waitFor(() => expect(h.client.emitMessagesConsumed).toHaveBeenCalledWith(['guide'], { steered: true }));
+        await waitFor(() => expect(h.client.emitMessagesConsumed).toHaveBeenCalledWith(['guide'], { steered: true, clearQueuedThinkingGrace: true }));
         expect(h.natives[0]!.close).not.toHaveBeenCalled();
         expect(h.natives[0]!.inputs).toHaveLength(2);
         h.transcript.update(toolIndex, { status: 3, terminal: true });
@@ -372,7 +739,9 @@ describe('Antigravity native driver', () => {
         expect(h.session.thinking).toBe(false);
         expect(h.client.keepAlive).toHaveBeenLastCalledWith(false, h.session.mode, expect.anything());
         expect(h.transcript.rows[command]?.terminal).toBe(false);
-        expect(h.client.sendAgentMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-call-result', callId: 'daemon-call' }));
+        expect(h.client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-call', callId: 'daemon-call', status: 'completed' }));
+        expect(h.client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-call-result', callId: 'daemon-call',
+            output: expect.objectContaining({ stdout: expect.stringContaining('background') }) }));
         expect(h.natives[0]!.close).not.toHaveBeenCalled();
 
         h.queue.push('check the server', MODE, 'two');
@@ -380,7 +749,7 @@ describe('Antigravity native driver', () => {
         h.acknowledge('check the server'); h.finish('The server is healthy.');
         await waitFor(() => expect(h.readyCount()).toBe(2));
         expect(h.factory).toHaveBeenCalledOnce();
-        expect(h.client.emitMessagesConsumed).toHaveBeenLastCalledWith(['two']);
+        expect(h.client.emitMessagesConsumed).toHaveBeenLastCalledWith(['two'], { clearQueuedThinkingGrace: true });
     });
 
     it('waits for native idle and permission clearance even when the screen and trajectory appear done', async () => {
@@ -430,12 +799,12 @@ describe('Antigravity native driver', () => {
         await waitFor(() => expect(h.natives[1]?.inputs).toEqual([{ text: 'continue', steer: false }]));
         expect(native.close).toHaveBeenCalled();
         expect(h.factory).toHaveBeenLastCalledWith('/tmp', MODE, ID);
-        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['one']);
+        expect(h.client.emitMessagesConsumed).toHaveBeenCalledExactlyOnceWith(['one'], { clearQueuedThinkingGrace: true });
         h.acknowledge('continue'); h.finish();
         await waitFor(() => expect(h.readyCount()).toBe(1));
         expect(errors()).toEqual([...retries, fatal]);
         expect(h.session.thinking).toBe(false);
-        expect(h.client.emitMessagesConsumed).toHaveBeenLastCalledWith(['next']);
+        expect(h.client.emitMessagesConsumed).toHaveBeenLastCalledWith(['next'], { clearQueuedThinkingGrace: true });
         expect(h.client.sendSessionEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'abort-restore' }));
     });
 
@@ -503,13 +872,14 @@ describe('Antigravity native driver', () => {
         });
         h.transcript.append({ type: 17, executionId: '', error: 'Agent execution terminated due to error.' });
 
-        await waitFor(() => expect(h.client.emitMessagesConsumed).toHaveBeenCalledWith(['guide'], { steered: true }));
+        await waitFor(() => expect(h.client.emitMessagesConsumed).toHaveBeenCalledWith(['guide'], { steered: true, clearQueuedThinkingGrace: true }));
         expect(native.close).not.toHaveBeenCalled();
         expect(h.readyCount()).toBe(0);
         expect(h.session.thinking).toBe(true);
 
         native.nativeStatus = parseAgyNativeStatus('{"agent_state":"idle"}');
         h.finish('Recovered via steer');
+        h.transcript.update(h.transcript.rows.length - 1, { executionId: 'steered-execution' });
         await waitFor(() => expect(h.readyCount()).toBe(1));
         expect(native.close).not.toHaveBeenCalled();
         expect(h.factory).toHaveBeenCalledOnce();

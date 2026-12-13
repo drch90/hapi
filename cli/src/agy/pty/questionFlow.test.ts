@@ -79,6 +79,7 @@ function questionFlow(questions: AgyNativeQuestion[], writeInPages: boolean[]) {
     const errors = vi.fn();
     const handler = new AgyPtyPermissionHandler(client, native, {
         read: async from => row.index >= from ? [row] : [],
+        readIndices: async indices => indices.includes(row.index) ? [row] : [],
         maxIndex: async () => row.index,
         close() {},
     }, () => true, async () => {}, errors);

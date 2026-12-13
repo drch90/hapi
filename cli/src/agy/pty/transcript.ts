@@ -1,5 +1,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import type { Database } from 'bun:sqlite';
 import { isObject } from '@hapi/protocol';
 
@@ -126,6 +128,11 @@ export type AgyNativeStep = {
     createdAt: number | undefined;
     executionId: string;
     userText: string;
+    userTextWithMentions?: string;
+    /** Includes opaque protobuf changes when deciding whether SQLite is quiet. */
+    revision?: string;
+    systemMessage?: string;
+    background?: boolean;
     interrupting: boolean;
     text: string;
     thinking: string;
@@ -139,6 +146,29 @@ export type AgyNativeStep = {
     questionDecision?: AgyNativeQuestionDecision;
     error: string;
 };
+
+function decodeUserItems(user: Proto): string | undefined {
+    const items = user.messages(3);
+    if (!items.length) return;
+    const parts: string[] = [];
+    for (const item of items) {
+        // TextOrScopeItem.chunk: text=1, item=2 (ContextScopeItem).
+        if (item.bytes(1)) { parts.push(item.text(1)); continue; }
+        const scope = item.message(2);
+        // ContextScopeItem: file=1, directory=2, file_line_range=10.
+        // PathScopeItem carries absolute_path=1 or absolute_uri=5.
+        const path = scope.bytes(1) ? scope.message(1) : scope.bytes(2) ? scope.message(2) : null;
+        const uri = path?.text(5) || (scope.bytes(10) ? scope.message(10).text(1) : '');
+        let reference = uri || path?.text(1);
+        if (reference?.startsWith('file:')) {
+            try { reference = fileURLToPath(reference); } catch { return; }
+        }
+        // Unknown scope kinds must not disappear from receipt comparison.
+        if (!reference) return;
+        parts.push(`@${reference}`);
+    }
+    return parts.join('');
+}
 
 export type AgyNativeRow = {
     idx: number;
@@ -182,7 +212,9 @@ export function decodeAgyStep(row: AgyNativeRow): AgyNativeStep {
     const status = step.number(4) ?? row.status;
     const metadata = step.message(5);
     const user = step.message(19);
+    const userItems = decodeUserItems(user);
     const planner = step.message(20);
+    const command = step.message(28);
     const tool = metadata.bytes(29) ? metadata.message(29) : metadata.message(4);
     const created = metadata.message(1);
     const model = metadata.message(24);
@@ -240,7 +272,11 @@ export function decodeAgyStep(row: AgyNativeRow): AgyNativeStep {
         failed: [4, 5, 6, 7, 12].includes(status), invalidated: status === 4 || status === 5,
         createdAt: created.number(1) === undefined ? undefined : created.number(1)! * 1000 + (created.number(2) ?? 0) / 1e6,
         executionId: metadata.text(12),
-        userText: user.text(2) || user.messages(3).map(item => item.text(1)).join(''),
+        userText: user.text(2) || userItems || user.messages(3).map(item => item.text(1)).join(''),
+        ...(userItems !== undefined ? { userTextWithMentions: userItems } : {}),
+        revision: createHash('sha256').update(row.step_payload).digest('hex'),
+        ...(type === 101 ? { systemMessage: step.message(114).text(1) } : {}),
+        ...(type === 21 && command.number(32) === 1 ? { background: true } : {}),
         interrupting: metadata.number(33) === 1,
         text: planner.text(8) || planner.text(1),
         thinking: planner.text(3) || planner.text(16),
@@ -249,7 +285,7 @@ export function decodeAgyStep(row: AgyNativeRow): AgyNativeStep {
         ...(tool.text(1) && tool.text(2) ? { tool: {
             id: tool.text(1), name: tool.text(2), input,
             summary: metadata.text(30),
-            output: step.message(140).message(2).text(1) || errorText,
+            output: step.message(140).message(2).text(1) || command.message(21).text(1) || command.message(26).text(1) || errorText,
         } } : {}),
         ...(stepQuestions.length > 0 ? { questions: stepQuestions } : {}),
         ...(permission ? { permission } : {}),
@@ -263,18 +299,47 @@ export function decodeAgyStep(row: AgyNativeRow): AgyNativeStep {
 }
 
 function normalizeReceiptText(text: string): string {
-    // The native editor normalizes CRLF/CR, removes trailing pasted newlines,
-    // and trims input before expanding large-paste placeholders. Compare the
-    // full content with boundary whitespace normalized, preserving its body.
-    return text.replace(/\r\n?/g, '\n').trim();
+    // Native paste/mention expansion can trim each line and expand tabs.
+    // Preserve line boundaries and every non-whitespace character; a truncated
+    // paste or a different file must still fail the text comparison.
+    return text.replace(/\r\n?/g, '\n').split('\n')
+        .map(line => line.replace(/[\t ]+/g, ' ').trim()).join('\n').trim();
 }
 
 export function matchesAgyReceipt(step: AgyNativeStep, text: string, mode: string): boolean {
     if (step.type !== 14 || step.invalidated) return false;
     const expected = normalizeReceiptText(text);
-    const received = normalizeReceiptText(step.userText);
-    return expected !== '' && (received === expected || mode === 'plan' && received.startsWith('/plan ')
-        && normalizeReceiptText(received.slice('/plan '.length)) === expected);
+    return expected !== '' && [step.userText, step.userTextWithMentions].some(text => {
+        if (text === undefined) return false;
+        const received = normalizeReceiptText(text);
+        const prefixed = text.replace(/\r\n?/g, '\n').trim();
+        return received === expected || mode === 'plan' && prefixed.startsWith('/plan ')
+            && normalizeReceiptText(prefixed.slice('/plan '.length)) === expected;
+    });
+}
+
+/** A RUNNING async dispatch may outlive its foreground response. A later
+ * terminal planner response is required when native did not mark it daemon. */
+export function isAgyBackgroundStep(step: AgyNativeStep, steps: Iterable<AgyNativeStep>): boolean {
+    if (step.terminal || step.status !== 2 || step.permission || !step.tool) return false;
+    if (step.background || step.tool.name === 'run_command' && isObject(step.tool.input) && step.tool.input.IsDaemon === true) return true;
+    if (!['run_command', 'schedule', 'invoke_subagent', 'run_workflow'].includes(step.tool.name)) return false;
+    return [...steps].some(next => next.index > step.index && next.type === 15 && next.terminal
+        && !next.failed && !next.invalidated && (!step.executionId || next.executionId === step.executionId));
+}
+
+export class AgyTranscriptInitializingError extends Error {}
+
+export function isAgySqliteBusy(error: unknown): boolean {
+    const code = isObject(error) ? error.code : undefined;
+    return code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED' || /SQLITE_BUSY|SQLITE_LOCKED|database is locked/.test(String(error));
+}
+
+export function isAgyTranscriptInitializing(error: unknown): boolean {
+    const code = isObject(error) ? error.code : undefined;
+    return error instanceof AgyTranscriptInitializingError || isAgySqliteBusy(error)
+        || code === 'SQLITE_CANTOPEN' || code === 'ENOENT'
+        || /SQLITE_CANTOPEN|unable to open database file|no such table: (?:trajectory_meta|steps)\b/.test(String(error));
 }
 
 type AgyExecutionFailure = { executionId: string; lastStepIndex: number };
@@ -290,6 +355,7 @@ export function decodeAgyExecutionFailure(data: Uint8Array): AgyExecutionFailure
 export interface AgyTranscriptSource {
     maxIndex(): Promise<number>;
     read(fromIndex: number): Promise<AgyNativeStep[]>;
+    readIndices(indices: readonly number[]): Promise<AgyNativeStep[]>;
     latestExecutionFailure?(): Promise<AgyExecutionFailure | null>;
     title?(): Promise<string | null>;
     close(): void;
@@ -301,24 +367,62 @@ export interface AgyTranscriptSource {
 export class AgyTranscriptCursor {
     readonly steps = new Map<number, AgyNativeStep>();
     private nextIndex: number;
+    private readonly snapshots = new Map<number, string>();
+    private refreshing: Promise<void> = Promise.resolve();
+    revision = 0;
+    lastChangedAt = Date.now();
     constructor(private readonly source: AgyTranscriptSource, readonly startIndex: number) {
         this.nextIndex = startIndex;
     }
 
-    async refresh(all = false): Promise<void> {
+    refresh(all = false, startIndex = this.startIndex): Promise<void> {
+        const result = this.refreshing.then(() => this.refreshExclusive(all, Math.max(startIndex, this.startIndex)));
+        this.refreshing = result.catch(() => {});
+        return result;
+    }
+
+    get lastIndex(): number { return this.nextIndex - 1; }
+
+    private record(step: AgyNativeStep): void {
+        const snapshot = step.revision ? `${step.revision}:${step.type}:${step.status}` : JSON.stringify(step);
+        if (this.snapshots.get(step.index) !== snapshot) {
+            this.revision++;
+            this.lastChangedAt = Date.now();
+            this.snapshots.set(step.index, snapshot);
+        }
+        this.steps.set(step.index, step);
+        this.nextIndex = Math.max(this.nextIndex, step.index + 1);
+    }
+
+    private async refreshExclusive(all: boolean, startIndex: number): Promise<void> {
         if (this.nextIndex > this.startIndex && await this.source.maxIndex() < this.nextIndex - 1) {
             throw new Error('Antigravity rewound the native trajectory during delivery');
         }
-        let from = all ? this.startIndex : Math.max(this.startIndex, this.nextIndex - 1);
-        if (!all) for (const step of this.steps.values()) if (!step.terminal) from = Math.min(from, step.index);
+        let from = all ? startIndex : Math.max(this.startIndex, this.nextIndex - 1);
+        const unfinished = [...this.steps.values()].filter(step => !step.terminal && step.index < from).map(step => step.index);
+        if (unfinished.length) {
+            const rows = await this.source.readIndices(unfinished);
+            if (rows.length !== unfinished.length) throw new Error('Antigravity removed unfinished trajectory steps during delivery');
+            for (const step of rows) this.record(step);
+        }
         while (true) {
             const page = await this.source.read(from);
             for (const step of page) {
-                this.steps.set(step.index, step);
-                this.nextIndex = Math.max(this.nextIndex, step.index + 1);
+                this.record(step);
             }
             if (page.length < 512) break;
             from = page[page.length - 1]!.index + 1;
+        }
+    }
+
+    /** Keep unfinished rows and the trailing row for idle wakeups, without
+     * retaining/re-emitting the entire history of a long-lived process. */
+    prune(): void {
+        for (const step of this.steps.values()) {
+            if (step.terminal && step.index < this.lastIndex) {
+                this.steps.delete(step.index);
+                this.snapshots.delete(step.index);
+            }
         }
     }
 
@@ -338,32 +442,40 @@ export class AgyTranscriptCursor {
     }
 
     get settled(): boolean {
-        // Native daemon commands keep RUNNING in SQLite after the agent has
-        // returned to its input prompt. Their lifetime must not hold the
-        // foreground turn open. Queued commands and approvals still block;
-        // the driver also requires a confirmed, stable native idle state.
-        return [...this.steps.values()].every(step => step.terminal || (
-            step.status === 2
-            && step.tool?.name === 'run_command'
-            && isObject(step.tool.input)
-            && step.tool.input.IsDaemon === true
-        ));
+        return this.settledAfter(this.startIndex - 1);
+    }
+
+    settledAfter(baseline: number): boolean {
+        const steps = [...this.steps.values()].filter(step => step.index > baseline);
+        return steps.every(step => step.terminal || isAgyBackgroundStep(step, steps));
     }
 }
 
 export class AgyTranscript {
     private db: Database | null = null;
     private summaries: Database | null = null;
+    private opening: Promise<void> | null = null;
+    private generation = 0;
     constructor(readonly sessionId: string, private readonly directory = join(homedir(), '.gemini', 'antigravity-cli', 'conversations')) {
         if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(sessionId)) throw new Error('Invalid native Antigravity session ID');
     }
-    async open(): Promise<void> {
-        if (this.db) return;
+    open(): Promise<void> {
+        if (this.db) return Promise.resolve();
+        this.opening ??= this.openExclusive(this.generation).finally(() => { this.opening = null; });
+        return this.opening;
+    }
+    private async openExclusive(generation: number): Promise<void> {
         const { Database } = await import('bun:sqlite');
-        this.db = new Database(join(this.directory, `${this.sessionId}.db`), { readonly: true });
-        this.db.exec('PRAGMA busy_timeout = 100');
-        const meta = this.db.query('SELECT cascade_id FROM trajectory_meta LIMIT 1').get() as { cascade_id: string } | null;
-        if (meta?.cascade_id !== this.sessionId) throw new Error('Antigravity conversation identity does not match its trajectory');
+        const db = new Database(join(this.directory, `${this.sessionId}.db`), { readonly: true });
+        try {
+            db.exec('PRAGMA busy_timeout = 100');
+            const meta = db.query('SELECT cascade_id FROM trajectory_meta LIMIT 1').get() as { cascade_id: string } | null;
+            if (!meta?.cascade_id) throw new AgyTranscriptInitializingError('Antigravity trajectory identity is not committed yet');
+            if (meta.cascade_id !== this.sessionId) throw new Error('Antigravity conversation identity does not match its trajectory');
+            db.query('SELECT idx FROM steps LIMIT 0').all();
+            if (generation !== this.generation) throw new Error('Antigravity transcript closed during initialization');
+            this.db = db;
+        } catch (error) { db.close(); throw error; }
     }
     async maxIndex(): Promise<number> {
         await this.open();
@@ -374,6 +486,19 @@ export class AgyTranscript {
         await this.open();
         const rows = this.db!.query('SELECT idx, step_type, status, step_format, step_payload FROM steps WHERE idx >= ? ORDER BY idx LIMIT 512').all(fromIndex) as AgyNativeRow[];
         return rows.map(decodeAgyStep);
+    }
+    async readIndices(indices: readonly number[]): Promise<AgyNativeStep[]> {
+        if (!indices.length) return [];
+        await this.open();
+        const result: AgyNativeStep[] = [];
+        // Stay below SQLite's variable limit even with many concurrent tools.
+        for (let offset = 0; offset < indices.length; offset += 256) {
+            const page = indices.slice(offset, offset + 256);
+            const rows = this.db!.query(`SELECT idx, step_type, status, step_format, step_payload FROM steps WHERE idx IN (${page.map(() => '?').join(',')}) ORDER BY idx`)
+                .all(...page) as AgyNativeRow[];
+            result.push(...rows.map(decodeAgyStep));
+        }
+        return result;
     }
     async latestExecutionFailure(): Promise<AgyExecutionFailure | null> {
         await this.open();
@@ -391,5 +516,5 @@ export class AgyTranscript {
             return row?.title ?? null;
         } catch { return null; } // Title enrichment must not interrupt delivery.
     }
-    close(): void { this.db?.close(); this.db = null; this.summaries?.close(); this.summaries = null; }
+    close(): void { this.generation++; this.db?.close(); this.db = null; this.summaries?.close(); this.summaries = null; }
 }

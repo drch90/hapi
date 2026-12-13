@@ -117,6 +117,99 @@ describe('native Antigravity input serialization', () => {
         expect(h.write.mock.calls.map(([key]) => key)).toEqual(['\x1b[200~hello\nworld\x1b[201~', '\r']);
     });
 
+    it('updates hidden-hint editing from a fresh idle hook instead of locking an old busy paint', async () => {
+        const id = '42c2e6b6-efca-4b44-85bb-746e6ef993ad';
+        const native = new NativeAgyProcess('/tmp', { permissionMode: 'request-review' }, id);
+        const separator = '─'.repeat(60);
+        let statusPath = '';
+        let paint!: (lines: string[], col?: number) => void;
+        vi.spyOn(AgentPtyManager.prototype, 'isRunning', 'get').mockReturnValue(true);
+        vi.spyOn(AgentPtyManager.prototype, 'spawn').mockImplementation(opts => {
+            const args = opts.args!;
+            statusPath = join(dirname(args[args.indexOf('--log-file') + 1]!), 'status.json');
+            writeFileSync(statusPath, JSON.stringify({ agent_state: 'idle', conversation_id: id }));
+            paint = (lines, col = 2) => opts.onData('\x1b[2J\x1b[H' + lines.join('\r\n') + `\x1b[2;${col + 1}H`);
+            paint([separator, '>', separator, '? for shortcuts  Gemini']);
+        });
+        try {
+            await native.start({ preloadPeerTools: false });
+            paint([separator, '>', separator, 'esc to cancel  Gemini']);
+            expect(native.state.busy).toBe(true);
+            writeFileSync(statusPath, JSON.stringify({ agent_state: 'working', conversation_id: id }));
+            await native.refreshStatus();
+            paint([separator, '> draft', separator, '                                    Gemini'], 7);
+            expect(native.state).toMatchObject({ kind: 'prompt', editing: true, busy: true });
+            writeFileSync(statusPath, JSON.stringify({ agent_state: 'idle', conversation_id: id }));
+            await native.refreshStatus();
+            expect(native.state).toMatchObject({ kind: 'prompt', editing: true, busy: false });
+            expect(native.failure).toBeNull();
+        } finally { await native.close(); }
+    });
+
+    it('preserves the active turn during a guidance paste with hidden hints and a stale hook', async () => {
+        const h = harness(); let revision = 0;
+        h.native.state.busy = true;
+        (h.native as unknown as { status: unknown }).status = parseAgyNativeStatus('{"agent_state":"idle"}');
+        vi.spyOn(h.native, 'revision', 'get').mockImplementation(() => revision);
+        h.write.mockImplementation(key => {
+            if (!key.startsWith('\x1b[200~')) return;
+            revision++;
+            h.native.state = { ...h.native.state, editor: 'guidance', editing: true, busy: false };
+            (h.native as unknown as { updateEditingBusy(): void }).updateEditingBusy();
+        });
+        await h.native.submit('guidance', true, async () => {});
+        expect(h.write.mock.calls.map(([key]) => key)).toEqual(['\x1b[200~guidance\x1b[201~', '\r']);
+        expect(h.native.failure).toBeNull();
+    });
+
+    it('clears guidance safely when its turn finishes after paste but before Enter', async () => {
+        const h = harness(); let revision = 0;
+        h.native.state.busy = true;
+        vi.spyOn(h.native, 'revision', 'get').mockImplementation(() => revision);
+        h.write.mockImplementation(key => {
+            revision++;
+            if (key.startsWith('\x1b[200~')) h.native.state = { ...h.native.state, editor: 'guidance', busy: false };
+            else if (key === '\x15') h.native.state.editor = '';
+        });
+        await expect(h.native.submit('guidance', true, async () => {})).rejects.toThrow('input changed while pasting');
+        expect(h.write.mock.calls.map(([key]) => key)).toEqual(['\x1b[200~guidance\x1b[201~', '\x15']);
+        expect(h.native.failure).toBeNull();
+        expect(h.native.state.editor).toBe('');
+        await h.native.submit('next', false, async () => {});
+        expect(h.write).toHaveBeenLastCalledWith('\r');
+    });
+
+    it('fails safely when an unsubmitted editor cannot be cleared, without ever pressing Enter', async () => {
+        const h = harness(); let revision = 0;
+        h.native.state.busy = true;
+        vi.spyOn(h.native, 'revision', 'get').mockImplementation(() => revision);
+        h.write.mockImplementation(key => {
+            if (key === '\x15') throw new Error('Clear failed');
+            revision++; h.native.state.editor = 'guidance'; h.native.state.busy = false;
+        });
+        await expect(h.native.submit('guidance', true, async () => {})).rejects.toThrow('input changed while pasting');
+        expect(h.write).not.toHaveBeenCalledWith('\r');
+        expect(h.native.failure).toBeInstanceOf(Error);
+        expect(h.native.failure).not.toBeInstanceOf(AgyIndeterminateDeliveryError);
+    });
+
+    it('does not damage a healthy process when input ownership changes before any paste bytes', async () => {
+        const h = harness();
+        await expect(h.native.submit('hello', false, async () => { h.native.state.busy = true; })).rejects.toThrow('input changed before submission');
+        expect(h.write).not.toHaveBeenCalled();
+        expect(h.native.failure).toBeNull();
+    });
+
+    it('uses durable idle confirmation only for an empty native prompt', () => {
+        const h = harness(); h.native.state.busy = true;
+        (h.native as unknown as { status: unknown }).status = parseAgyNativeStatus('{"agent_state":"idle"}');
+        h.native.confirmIdle(); expect(h.native.state.busy).toBe(false);
+        h.native.state.busy = true; h.native.state.kind = 'permission';
+        h.native.confirmIdle(); expect(h.native.state.busy).toBe(true);
+        h.native.state.kind = 'prompt'; h.native.state.editor = 'draft';
+        h.native.confirmIdle(); expect(h.native.state.busy).toBe(true);
+    });
+
     it('cannot send text while a native dialog owns input', async () => {
         const h = harness(); h.native.state.kind = 'permission';
         await expect(h.native.submit('hello', true, async () => {})).rejects.toThrow('dialog');
