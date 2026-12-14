@@ -67,9 +67,14 @@ describe('Antigravity native terminal state', () => {
         expect(readAgyTerminalState(paint([separator, '> ', separator, 'Further model output'], { row: 3, col: 4 })).kind).toBe('other');
     });
 
-    it.each(['Type a message...', 'Ask me anything…'])('recognizes the empty native placeholder %s only at the empty cursor', text => {
+    it.each(['Type a message...', 'Ask me anything…', 'Run tests to verify the fix'])('recognizes the empty native placeholder or suggestion %s only at the idle empty cursor', text => {
         expect(readAgyTerminalState(paint([separator, `> ${text}`, separator, '? for shortcuts'], { row: 1, col: 2 })).editor).toBe('');
         expect(readAgyTerminalState(paint([separator, `> ${text}`, separator, '                                      Gemini'], { row: 1, col: text.length + 2 })).editor).toBe(text);
+    });
+
+    it('preserves multiline editor content even if the shortcut footer is still visible at col 2', () => {
+        const screen = paint([separator, '> first line', '  second line', separator, '? for shortcuts  Model'], { row: 1, col: 2 });
+        expect(readAgyTerminalState(screen)).toMatchObject({ kind: 'prompt', editor: 'first line\nsecond line' });
     });
 
     it('recognizes slash completion separately from model work or permission input', () => {

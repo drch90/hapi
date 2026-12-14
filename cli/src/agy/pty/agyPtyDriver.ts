@@ -524,13 +524,17 @@ export class AgyPtyDriver extends RemoteLauncherBase {
         const cursor = turn.cursor!;
         const { screenIdle, statusIdle, blocked } = this.idleSignals(turn);
         if (!turn.acknowledged || turn.pending || blocked || !cursor.settledAfter(turn.baseline)) return null;
-        const receiptIndex = Math.max(turn.baseline, ...turn.receipts);
+        const hasReceipt = turn.receipts.size > 0;
+        const receiptIndex = hasReceipt ? Math.max(...turn.receipts) : turn.baseline;
         const planners = this.stepsForTurn(turn).filter(step => step.type === 15 && !step.invalidated);
         const latest = planners.reduce<AgyNativeStep | undefined>((last, step) => !last || step.index > last.index ? step : last, undefined);
-        const executionId = cursor.steps.get(receiptIndex)?.executionId;
-        const responseDone = latest?.terminal === true && latest.index > receiptIndex
-            && (!executionId || !latest.executionId || latest.executionId === executionId);
-        const quietMs = Date.now() - cursor.lastChangedAt;
+        // Only compare execution IDs against an actual input receipt of this turn;
+        // a reactive wakeup's baseline is the previous turn's retained trailing step.
+        const receiptExecutionId = hasReceipt ? cursor.steps.get(receiptIndex)?.executionId : undefined;
+        const receiptResponded = !receiptExecutionId || planners.some(step => step.terminal && step.index > receiptIndex
+            && (!step.executionId || step.executionId === receiptExecutionId));
+        const responseDone = latest?.terminal === true && latest.index > receiptIndex && receiptResponded;
+        const quietMs = Date.now() - cursor.foregroundChangedAt;
         // Both independent native idle signals are enough after the stable
         // idle drain. A daemon may keep writing output while they stay idle.
         if (responseDone && screenIdle && statusIdle) return 'native-idle';
@@ -547,7 +551,7 @@ export class AgyPtyDriver extends RemoteLauncherBase {
         const steps = this.stepsForTurn(turn);
         logger.debug('[agy] PTY turn', { event, conversationId: turn.owner?.process.sessionId, baseline: turn.baseline,
             elapsedMs: Date.now() - turn.startedAt, submitted: turn.submitted, acknowledged: turn.acknowledged,
-            quietMs: turn.cursor ? Date.now() - turn.cursor.lastChangedAt : undefined,
+            quietMs: turn.cursor ? Date.now() - turn.cursor.foregroundChangedAt : undefined,
             terminal: state ? { kind: state.kind, busy: state.busy, editing: state.editing, editorLength: state.editor?.length } : undefined,
             nativeState: turn.owner?.process.nativeStatus?.state, permissionPending: turn.owner?.process.nativeStatus?.permissionPending,
             pending: turn.pending ? { baseline: turn.pending.baseline, submitted: turn.pending.submitted,

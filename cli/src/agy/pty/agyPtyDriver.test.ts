@@ -341,6 +341,36 @@ describe('Antigravity native driver', () => {
         await waitFor(() => expect(h.readyCount()).toBe(1));
     });
 
+    it('settles a normal turn when a follow-up autonomous execution finishes after the receipt execution responded', async () => {
+        const h = harness(); h.queue.push('start task', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('start task');
+        h.transcript.append({ text: 'Task launched', executionId: 'execution' });
+        h.transcript.append({ type: 101, systemMessage: 'Task finished', executionId: 'followup' });
+        h.transcript.append({ text: 'Follow-up complete', executionId: 'followup' });
+        h.natives[0]!.state.busy = false;
+        h.natives[0]!.nativeStatus = parseAgyNativeStatus('{"agent_state":"idle"}');
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.session.thinking).toBe(false);
+        expect(h.client.keepAlive).toHaveBeenLastCalledWith(false, h.session.mode, expect.anything());
+        expect(h.client.sendAgySessionMessage).toHaveBeenCalledWith(expect.objectContaining({ content: 'Follow-up complete' }), ID);
+    });
+
+    it('does not let ongoing daemon writes hold a turn when only one native idle signal is present', async () => {
+        const h = harness(); h.queue.push('start server', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('start server');
+        const index = h.transcript.append({ type: 132, status: 2, terminal: false,
+            tool: { id: 'daemon', name: 'run_command', input: { IsDaemon: true }, summary: '', output: '' } });
+        h.finish('Server is ready');
+        h.natives[0]!.state.busy = true;
+        h.natives[0]!.nativeStatus = parseAgyNativeStatus('{"agent_state":"idle"}');
+        let tick = 0;
+        const updates = setInterval(() => h.transcript.update(index, { tool: { ...h.transcript.rows[index]!.tool!, output: `Log ${tick++}` } }), 25);
+        try { await waitFor(() => expect(h.readyCount()).toBe(1)); }
+        finally { clearInterval(updates); }
+        expect(h.session.thinking).toBe(false);
+        expect(h.natives[0]!.close).not.toHaveBeenCalled();
+    });
+
     it('does not let ongoing daemon writes hold a turn whose native screen and hook are both idle', async () => {
         const h = harness(); h.queue.push('start server', MODE, 'one');
         await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1)); h.acknowledge('start server');
@@ -386,6 +416,29 @@ describe('Antigravity native driver', () => {
         h.acknowledge('guidance'); h.finish(); await waitFor(() => expect(h.readyCount()).toBe(1));
         expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
         expect(h.natives[0]!.close).not.toHaveBeenCalled();
+    });
+
+    it('settles a reactive wakeup after a prior turn whose retained trailing step has a different executionId', async () => {
+        const h = harness(); h.queue.push('launch background work', MODE, 'one');
+        await waitFor(() => expect(h.natives[0]?.inputs).toHaveLength(1));
+        h.acknowledge('launch background work');
+        h.finish('Started background task');
+        await waitFor(() => expect(h.readyCount()).toBe(1));
+        expect(h.session.thinking).toBe(false);
+
+        h.transcript.append({ type: 101, systemMessage: 'Background task completed', executionId: 'background-followup' });
+        const replyIndex = h.transcript.append({ type: 15, status: 8, terminal: false, text: 'Summarizing background result', executionId: 'background-followup' });
+        h.natives[0]!.state.busy = true;
+        h.natives[0]!.nativeStatus = parseAgyNativeStatus('{"agent_state":"working"}');
+        await waitFor(() => expect(h.session.thinking).toBe(true));
+
+        h.transcript.update(replyIndex, { status: 3, terminal: true, text: 'Background task finished cleanly.' });
+        h.natives[0]!.state.busy = false;
+        h.natives[0]!.nativeStatus = parseAgyNativeStatus('{"agent_state":"idle"}');
+        await waitFor(() => expect(h.readyCount()).toBe(2));
+        expect(h.session.thinking).toBe(false);
+        expect(h.client.keepAlive).toHaveBeenLastCalledWith(false, h.session.mode, expect.anything());
+        expect(h.client.sendAgySessionMessage).toHaveBeenCalledWith(expect.objectContaining({ content: 'Background task finished cleanly.' }), ID);
     });
 
     it('follows idle SYSTEM_MESSAGE wakeups and holds queued input until the autonomous execution finishes', async () => {

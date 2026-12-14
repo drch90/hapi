@@ -284,7 +284,7 @@ describe('native Antigravity trajectory', () => {
         expect(cursor.settled).toBe(true);
     });
 
-    it.each(['run_command', 'schedule', 'invoke_subagent', 'run_workflow'])('settles %s only after its associated foreground response', async tool => {
+    it.each(['run_command', 'schedule', 'invoke_subagent', 'run_workflow', 'swarm'])('settles %s only after its associated foreground response', async tool => {
         const running = { ...decode(number(1, 132), number(4, 2), message(5, string(12, 'run'),
             message(4, string(1, 'async'), string(2, tool), string(3, '{"IsDaemon":false}')))), index: 0 };
         const response = { ...decode(number(1, 15), number(4, 3), message(5, string(12, 'run'))), index: 1 };
@@ -340,7 +340,70 @@ describe('native Antigravity trajectory', () => {
             now = 2_000;
             await cursor.refresh(); expect(cursor.lastChangedAt).toBe(1_000); expect(cursor.revision).toBe(revision);
             rows[0] = { ...rows[0]!, revision: 'opaque-field-changed' };
-            await cursor.refresh(); expect(cursor.lastChangedAt).toBe(2_000); expect(cursor.revision).toBe(revision + 1);
+            await cursor.refresh(); expect(cursor.lastChangedAt).toBe(2_000); expect(cursor.foregroundChangedAt).toBe(2_000); expect(cursor.revision).toBe(revision + 1);
+        } finally { clock.mockRestore(); }
+    });
+
+    it('does not reset foregroundChangedAt on ongoing background daemon writes', async () => {
+        let now = 1_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+            const rows: AgyNativeStep[] = [
+                { ...decode(number(1, 132), number(4, 2), message(5, message(4, string(1, 'daemon'), string(2, 'run_command'), string(3, '{"IsDaemon":true}')))), index: 0, revision: 'v1' },
+                { ...decode(number(1, 15), number(4, 3)), index: 1, revision: 'done' },
+            ];
+            const source = { maxIndex: async () => rows.length - 1, read: async (from: number) => rows.slice(from),
+                readIndices: async (indices: readonly number[]) => rows.filter(row => indices.includes(row.index)), close() {} };
+            const cursor = new AgyTranscriptCursor(source, 0);
+            await cursor.refresh();
+            expect(cursor.foregroundChangedAt).toBe(1_000);
+            now = 2_500;
+            rows[0] = { ...rows[0]!, revision: 'v2' };
+            await cursor.refresh();
+            expect(cursor.lastChangedAt).toBe(2_500);
+            expect(cursor.foregroundChangedAt).toBe(1_000);
+            now = 3_000;
+            rows[0] = { ...rows[0]!, status: 3, terminal: true, revision: 'v3' };
+            await cursor.refresh();
+            expect(cursor.foregroundChangedAt).toBe(3_000);
+        } finally { clock.mockRestore(); }
+    });
+
+    it('keeps ignoring non-daemon background step writes after its originating planner step is pruned', async () => {
+        let now = 1_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+            const rows: AgyNativeStep[] = [
+                { ...decode(number(1, 132), number(4, 2), message(5, string(12, 'exec-1'),
+                    message(4, string(1, 'bg-cmd'), string(2, 'run_command'), string(3, '{"IsDaemon":false}')))), index: 0, revision: 'bg-v1' },
+                { ...decode(number(1, 15), number(4, 3), message(5, string(12, 'exec-1'))), index: 1, revision: 'p1' },
+            ];
+            const source = { maxIndex: async () => rows.length - 1, read: async (from: number) => rows.slice(from),
+                readIndices: async (indices: readonly number[]) => rows.filter(row => indices.includes(row.index)), close() {} };
+            const cursor = new AgyTranscriptCursor(source, 0);
+            await cursor.refresh();
+            expect(cursor.foregroundChangedAt).toBe(1_000);
+
+            // Turn 2 adds a later execution and prunes Turn 1's planner response.
+            now = 2_000;
+            rows.push({ ...decode(number(1, 15), number(4, 3), message(5, string(12, 'exec-2'))), index: 2, revision: 'p2' });
+            await cursor.refresh();
+            cursor.prune();
+            expect(cursor.steps.has(1)).toBe(false);
+            expect(cursor.foregroundChangedAt).toBe(2_000);
+
+            // Turn 1's non-daemon background step keeps writing logs in Turn 3.
+            now = 3_500;
+            rows[0] = { ...rows[0]!, revision: 'bg-v2' };
+            await cursor.refresh();
+            expect(cursor.lastChangedAt).toBe(3_500);
+            expect(cursor.foregroundChangedAt).toBe(2_000);
+
+            // Transitioning out of RUNNING (e.g. DONE) still advances foregroundChangedAt.
+            now = 4_000;
+            rows[0] = { ...rows[0]!, status: 3, terminal: true, revision: 'bg-done' };
+            await cursor.refresh();
+            expect(cursor.foregroundChangedAt).toBe(4_000);
         } finally { clock.mockRestore(); }
     });
 

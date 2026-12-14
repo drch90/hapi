@@ -323,9 +323,9 @@ export function matchesAgyReceipt(step: AgyNativeStep, text: string, mode: strin
 export function isAgyBackgroundStep(step: AgyNativeStep, steps: Iterable<AgyNativeStep>): boolean {
     if (step.terminal || step.status !== 2 || step.permission || !step.tool) return false;
     if (step.background || step.tool.name === 'run_command' && isObject(step.tool.input) && step.tool.input.IsDaemon === true) return true;
-    if (!['run_command', 'schedule', 'invoke_subagent', 'run_workflow'].includes(step.tool.name)) return false;
+    if (!['run_command', 'schedule', 'invoke_subagent', 'run_workflow', 'swarm'].includes(step.tool.name)) return false;
     return [...steps].some(next => next.index > step.index && next.type === 15 && next.terminal
-        && !next.failed && !next.invalidated && (!step.executionId || next.executionId === step.executionId));
+        && !next.failed && !next.invalidated && (!step.executionId || !next.executionId || next.executionId === step.executionId));
 }
 
 export class AgyTranscriptInitializingError extends Error {}
@@ -368,9 +368,11 @@ export class AgyTranscriptCursor {
     readonly steps = new Map<number, AgyNativeStep>();
     private nextIndex: number;
     private readonly snapshots = new Map<number, string>();
+    private readonly backgroundSteps = new Set<number>();
     private refreshing: Promise<void> = Promise.resolve();
     revision = 0;
     lastChangedAt = Date.now();
+    foregroundChangedAt = Date.now();
     constructor(private readonly source: AgyTranscriptSource, readonly startIndex: number) {
         this.nextIndex = startIndex;
     }
@@ -383,12 +385,14 @@ export class AgyTranscriptCursor {
 
     get lastIndex(): number { return this.nextIndex - 1; }
 
-    private record(step: AgyNativeStep): void {
+    private record(step: AgyNativeStep, changed: Array<{ previous: AgyNativeStep | undefined; step: AgyNativeStep }>): void {
         const snapshot = step.revision ? `${step.revision}:${step.type}:${step.status}` : JSON.stringify(step);
+        const previous = this.steps.get(step.index);
         if (this.snapshots.get(step.index) !== snapshot) {
             this.revision++;
             this.lastChangedAt = Date.now();
             this.snapshots.set(step.index, snapshot);
+            changed.push({ previous, step });
         }
         this.steps.set(step.index, step);
         this.nextIndex = Math.max(this.nextIndex, step.index + 1);
@@ -399,19 +403,39 @@ export class AgyTranscriptCursor {
             throw new Error('Antigravity rewound the native trajectory during delivery');
         }
         let from = all ? startIndex : Math.max(this.startIndex, this.nextIndex - 1);
+        const changed: Array<{ previous: AgyNativeStep | undefined; step: AgyNativeStep }> = [];
         const unfinished = [...this.steps.values()].filter(step => !step.terminal && step.index < from).map(step => step.index);
         if (unfinished.length) {
             const rows = await this.source.readIndices(unfinished);
             if (rows.length !== unfinished.length) throw new Error('Antigravity removed unfinished trajectory steps during delivery');
-            for (const step of rows) this.record(step);
+            for (const step of rows) this.record(step, changed);
         }
         while (true) {
             const page = await this.source.read(from);
             for (const step of page) {
-                this.record(step);
+                this.record(step, changed);
             }
             if (page.length < 512) break;
             from = page[page.length - 1]!.index + 1;
+        }
+        if (changed.length) {
+            const allSteps = [...this.steps.values()];
+            // Record confirmed background steps before later turns prune their
+            // originating planner responses, and drop them once they leave RUNNING.
+            for (const step of allSteps) {
+                if (!step.terminal && step.status === 2 && !step.permission) {
+                    if (isAgyBackgroundStep(step, allSteps)) this.backgroundSteps.add(step.index);
+                } else {
+                    this.backgroundSteps.delete(step.index);
+                }
+            }
+            // Ongoing stdout/progress writes on an already-running background step
+            // must not reset the foreground turn's quiet-settle clock.
+            const hasForegroundChange = changed.some(({ previous, step }) =>
+                !(previous && !previous.terminal && previous.status === 2
+                    && !step.terminal && step.status === 2 && !step.permission
+                    && this.backgroundSteps.has(step.index)));
+            if (hasForegroundChange) this.foregroundChangedAt = this.lastChangedAt;
         }
     }
 
@@ -422,6 +446,7 @@ export class AgyTranscriptCursor {
             if (step.terminal && step.index < this.lastIndex) {
                 this.steps.delete(step.index);
                 this.snapshots.delete(step.index);
+                this.backgroundSteps.delete(step.index);
             }
         }
     }

@@ -820,14 +820,16 @@ export function readAgyTerminalState(screen: AgyTerminalScreen): AgyTerminalStat
         const nativeMode = footer.match(/\b(accept-edits|auto|plan)\s*·/)?.[1] as AgyNativeMode | undefined;
         let editor = lines.slice(top + 1, i - 1).map((line, index) => index === 0 ? line.replace(/^> ?/, '') : line.replace(/^  /, '')).join('\n').trimEnd();
         if (!hints && (screen.cursor.row <= top || screen.cursor.row >= i - 1)) continue;
-        // A mode-change hint is painted as an editor placeholder. Its cursor
-        // stays at the empty input position; it is not text waiting to be sent.
-        // The empty-compaction notice keeps the idle shortcut footer but does
-        // not restore the VT cursor to the editor. Actual pasted text hides
-        // that footer, so it must remain intact even when its words match.
-        if (editor === 'Nothing to compact yet.' && /^\? for shortcuts/i.test(footer.trimStart())) editor = '';
+        // Mode-change hints and single-line idle placeholders/suggestions keep
+        // the cursor at the empty input position (col 2) while leaving the idle
+        // shortcut footer visible. The empty-compaction notice also keeps that
+        // footer without restoring the VT cursor to the editor. Actual pasted
+        // text hides the footer and moves the cursor, so it remains intact.
+        const idleShortcutFooter = /^\? for (?:shortcuts|help)/i.test(footer.trimStart());
+        if (editor === 'Nothing to compact yet.' && idleShortcutFooter) editor = '';
         else if (screen.cursor.row === top + 1 && screen.cursor.col === 2
-            && (/^(?:Plan|Auto|Accept[- ]edits|Default) mode:/i.test(editor)
+            && (idleShortcutFooter && !editor.includes('\n')
+                || /^(?:Plan|Auto|Accept[- ]edits|Default) mode:/i.test(editor)
                 && /shift\s*\+\s*tab to (?:cycle|switch)/i.test(editor)
                 || hints && /^(?:Type (?:a|your) message|Ask (?:me )?anything)(?:[.…]|\s*$)/i.test(editor))) editor = '';
         return { kind: 'prompt', busy: BUSY_PROMPT_HINTS.test(footer.trimStart()), mode: nativeMode ?? 'default',
