@@ -1,5 +1,5 @@
 import { AgyNativeUsageRequestSchema, type AgyNativeUsagePage, type AgyNativeUsageRequest } from '@hapi/protocol/apiTypes'
-import { AgyTranscript, type AgyTranscriptSource } from './transcript'
+import { AgyTranscript, type AgyTranscriptSource } from './nativeTranscript'
 
 /** This observer never submits input, attaches to the agent, or changes its native store. */
 export async function readAgyNativeUsage(

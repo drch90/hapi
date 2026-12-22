@@ -24,7 +24,7 @@ agent's integration; their supported syntax varies by agent.
 | Kimi | `hapi kimi` | ACP (`kimi acp`) | ✓ | ✓ | `default` `read-only` `safe-yolo` `yolo` | ✓ |
 | OpenCode | `hapi opencode` | ACP (`opencode acp`) | ✓ | ✓ | `default` `plan` `yolo` | ✓ |
 | DeepSeek Harness | `hapi dsh` | ACP (`dsh --profile acp` or configured server) | — | ✓ | Managed by DSH ACP composition | ✓* |
-| Antigravity (agy) | `hapi agy` | Native interactive terminal (1.5.2+) | — | ✓ | `request-review` `auto` `plan` `always-proceed` | ✓ |
+| Antigravity (agy) | `hapi agy` | ACP (`agy acp`, 1.5.0+; legacy stream-json fallback) | — | ✓ | `request-review` `auto` `plan` `always-proceed` | ✓ |
 | Pi | `hapi pi` | `pi --mode rpc` (JSON-line RPC over stdio) | — | ✓ | none (always auto-approve) | ✓ |
 | Gemini CLI | — | **Removed** — Google sunset the consumer Gemini CLI (2026-06-18) | — | — | — | — |
 
@@ -44,7 +44,7 @@ Steer, effort and history controls apply to sessions under remote control. The w
 | Kimi | — | ✓ | — | — | — |
 | OpenCode | ✓ | ✓ (reasoning effort) | Probed (OpenCode v2) | — | ✓ |
 | DeepSeek Harness | — | — | — | — | — |
-| Antigravity | ✓ (native terminal and ACP) | ✓ | — | — | — |
+| Antigravity | ✓ (ACP) | ✓ | — | — | — |
 | Pi | ✓ | ✓ | Probed | — | ✓ |
 
 - **Steer** delivers a queued message into the running turn instead of waiting for it to end. See [Composer](./composer.md).
@@ -424,93 +424,40 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
 - **GitHub Copilot** (`hapi copilot`) — Copilot CLI over ACP (`copilot --acp --stdio`). Remote sessions can pick a reasoning effort in the composer when the active model offers one; HAPI applies it before the next turn through ACP `session/set_config_option`. [GitHub Copilot](https://github.com/features/copilot)
 - **Kimi** (`hapi kimi`) — Moonshot AI's Kimi CLI over ACP (`kimi acp`). Remote sessions can pick a thinking level in the composer when the active model offers one; HAPI applies it before the next turn through ACP `session/set_config_option`. [MoonshotAI/kimi-cli](https://github.com/MoonshotAI/kimi-cli)
 - **OpenCode** (`hapi opencode`) — the open-source OpenCode agent over ACP (`opencode acp`). Mid-turn steering uses concurrent ACP in v1 and the durable native inbox in v2 (2.2.5+). Unconfirmed input stays held for explicit resolution; HAPI never replays it automatically. Windows v2 sessions also support native compact and retry status; local sessions can be imported through [Import local sessions](./import-local-sessions.md). [opencode.ai](https://opencode.ai)
-- **Antigravity** (`hapi agy`) — Google's Antigravity CLI, driven through
-  its native interactive terminal. Requires **agy 1.5.2 or newer**. HAPI prewarms
-  the process when the session opens and reuses it for subsequent turns. Normal
-  mode changes use native mode cycling; model, effort, and Always Proceed changes
-  restart the same conversation. Stop terminates the process and its tools; the
-  next send resumes the conversation. Input stays in HAPI's remote interface.
+- **Antigravity** (`hapi agy`) — Google's Antigravity CLI over ACP (`agy acp`,
+  requires **agy 1.5.0 or newer**, with automatic legacy stream-json fallback for
+  older builds). HAPI keeps a persistent ACP server for the session and switches
+  permission mode, model, and reasoning effort between turns without restarting
+  the process. Input stays in HAPI's remote interface.
 
   Use a queued message's **Steer** action, or **Send & steer** in supported
-  clients, to supply guidance during a running turn. HAPI sends ordinary text
-  through the native terminal with immediate delivery enabled. Antigravity
-  consumes it at a tool boundary; a background command can continue running.
-  Clients that follow the Hub default use its Queue/Steer preference; explicit
-  Queue keeps prompts for the next turn. Only one guidance message can await
-  a native receipt at a time. A delivery without
-  a confirmed receipt stays held for explicit retry or cancellation after failure;
-  HAPI never automatically replays it. Steered guidance uses the running turn's
-  settings, including when its queued settings differ.
+  clients, to supply guidance during a running turn. HAPI sends a concurrent ACP
+  `session/prompt` so Antigravity folds the guidance in at a tool boundary while
+  background commands continue running. Clients that follow the Hub default use
+  its Queue/Steer preference; explicit Queue keeps prompts for the next turn.
 
-  In the default `request-review` mode, agy's native allow/deny rules
-  apply first. Remaining permission requests appear in HAPI with **Allow** and
-  **Deny** actions. **Allow for session** selects agy's matching conversation
-  rule. For MCP, it covers the same server and tool across calls with different
-  arguments. For commands, agy can offer a command prefix. If the menu has
-  no matching conversation rule, HAPI remembers the exact operation for the
-  current process. Reconnecting the HAPI client keeps the running agy process.
-  agy 1.5.29 asks again after its process restarts, even for a resumed conversation.
-  Workspace and global rules are managed in agy.
-  Stop, process failure, and native withdrawal clear pending approvals.
-  `always-proceed` uses `--dangerously-skip-permissions`.
+  In `request-review` mode, Antigravity's native allow/deny rules apply first
+  and remaining tool calls appear in HAPI's approval UI. **Auto** uses
+  Antigravity's native ACP `auto` mode (requires native account eligibility and
+  an `agy` build with ACP Auto support); escalated operations appear in HAPI's
+  approval UI. **Plan** uses ACP `plan` mode. `always-proceed` keeps ACP in
+  `default` mode and lets HAPI auto-approve tool requests one-shot (questions
+  still require user answers) so switching back leaves no standing grants.
 
-  **Auto** uses Antigravity's native intelligent permission policy and requires
-  native account eligibility. Operations that still need a person appear in
-  HAPI's approval UI. **Plan** uses native planning behavior, including plan
-  artifacts and review requests; switch mode when ready to implement. Choose
-  these modes in New Session or session settings, or launch with
-  `hapi agy --permission-mode auto` / `hapi agy --permission-mode plan`.
-  Mode settings apply only to this process and do not rewrite global settings.
-
-  The native terminal loads global and workspace MCP servers. HAPI attaches
-  `list_peers`, `inspect_peer`, `ping_peer`, and `spawn_peer` through a private
-  extra workspace for the session. At startup and resume, HAPI opens agy's
-  local `/mcp` panel and waits for the peer tools before sending the first
-  user prompt. The model gets `inspect_peer` directly and loads the other
-  three tool schemas on demand. Native permission settings apply. Set
-  `HAPI_DISABLE_PEER_TOOLS=1` on the runner to disable the integration.
-  The retained ACP transport attaches HAPI self-session tools
-  (`change_title`, `session_job`, `skill_lookup`), appends system instructions,
-  and sends inline images when the agent advertises support, with path references
-  as fallback. Antigravity manifest/plugin skill discovery is also supported.
+  HAPI attaches its self-session MCP tools (`change_title`, `session_job`,
+  `skill_lookup`) and peer-session MCP tools (`list_peers`, `inspect_peer`,
+  `ping_peer`, `spawn_peer`; set `HAPI_DISABLE_PEER_TOOLS=1` on the runner to
+  disable) via the ACP MCP bridge (with `hapi` requested eagerly so schemas are
+  available on the first turn), appends HAPI session guidance via Antigravity's
+  system prompt channel, and forwards inline images when supported (falling back
+  to `@path` references). Safe self-session tools auto-approve; peer tools remain
+  gated by the session's permission mode. Slash commands and skills are negotiated
+  live over ACP `available_commands_update` (including `/compact`, `/usage`,
+  `/plan`, `/goal`, `/swarm`, and project skills). Context window updates arrive
+  from ACP `usage_update` notifications without adding billable token totals,
+  while per-turn usage feeds response summaries and the Usage dashboard (which
+  also recovers completed native calls from linked conversations).
   [Google Antigravity](https://antigravity.google)
-
-  Use HAPI's model and effort controls to change settings. In the web model
-  picker, models with multiple effort variants appear once, with a separate
-  effort selector showing the levels in the machine's catalog. For example,
-  launch with `hapi agy --model gemini-4-argon --effort high`. Models with only
-  one listed variant keep their original name and have no effort selector.
-  Model and effort changes apply to subsequently sent messages; queued messages
-  keep their settings. Replies and thinking stream incrementally, with model
-  attribution and native tool IDs. Prewarming and process reuse reduce HAPI's
-  dispatch delay; model inference and native tool-boundary waits still apply.
-  Common commands also work from chat:
-
-  | Commands | Behavior |
-  | --- | --- |
-  | `/usage`, `/quota` | Show model quota remaining and reset times. |
-  | `/context` | Show current context tokens and the model's window size. The context indicator updates automatically after resume and replies. |
-  | `/compact` | Run native conversation compaction and show its result. |
-  | `/clear`, `/new` | Start fresh native context while keeping HAPI chat history. |
-  | `/model`, `/effort` | Inspect or change the session's model and reasoning effort; use `default` to reset a selection. |
-  | `/plan [task]`, `/plan off`, `/auto`, `/default`, `/permissions` | Change session modes using the same settings as the UI. |
-  | `/help`, `/status` | List supported commands or inspect session settings. |
-
-  Queries and native operations are processed separately from ordinary prompts.
-  Other native dialogs and terminal-only commands require continuing directly in
-  `agy`. Completed native model calls report input/output tokens and cache
-  reads/writes to Usage and the response details. Calls are deduplicated by
-  native request identity. The Usage dashboard also recovers completed calls
-  from linked native conversations through an online, updated runner, including
-  older HAPI sessions, without restarting agents or replaying chat messages.
-  Recovery starts at the HAPI session's creation time and retains original call
-  timestamps; unavailable historical model names remain unknown. The dashboard
-  refreshes every 30 seconds while open. Context occupancy remains a separate
-  snapshot. Output includes native thinking tokens, and monetary costs are not
-  reported.
-  Account quotas reuse recent native observations when available, with a
-  bounded CLI query as fallback. The composer selects the Gemini or Claude/GPT
-  quota group for the current model, showing both when the model is unknown.
 
 - **Pi** (`hapi pi`) — the Pi coding agent running as `pi --mode rpc` (JSON-line RPC over piped stdio); remote-control only, no local TUI input path. [earendil-works/pi](https://github.com/earendil-works/pi)
 

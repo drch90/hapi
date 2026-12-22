@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AgyTranscriptCursor, decodeAgyExecutionFailure, decodeAgyStep, matchesAgyReceipt, type AgyNativeStep } from './transcript';
+import { AgyTranscriptCursor, decodeAgyExecutionFailure, decodeAgyStep, matchesAgyReceipt, type AgyNativeStep } from './nativeTranscript';
 
 function varint(value: number): number[] {
     const result: number[] = [];
@@ -428,7 +428,7 @@ describe('native Antigravity trajectory', () => {
         try {
             const source = `
                 import { Database } from 'bun:sqlite';
-                import { AgyTranscript, isAgyTranscriptInitializing } from './src/agy/pty/transcript.ts';
+                import { AgyTranscript, isAgyTranscriptInitializing } from './src/agy/nativeTranscript.ts';
                 const directory = ${JSON.stringify(directory)};
                 const id = '42c2e6b6-efca-4b44-85bb-746e6ef993ad';
                 const transcript = new AgyTranscript(id, directory);

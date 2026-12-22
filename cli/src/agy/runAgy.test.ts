@@ -11,26 +11,18 @@ const mocks = vi.hoisted(() => ({
     registerHandler: vi.fn(),
     onUserMessage: vi.fn(),
     receiveUserMessage: vi.fn(),
-    consumed: vi.fn(),
-    sendAgentMessage: vi.fn(),
     onCancelQueuedMessage: vi.fn(),
     cleanup: vi.fn(),
-    startPeerMcp: vi.fn(),
-    registerLifecycle: vi.fn(),
     markCrash: vi.fn(),
 }))
 
 vi.mock('./loop', () => ({ agyLoop: mocks.loop }))
-vi.mock('./pty/peerMcp', () => ({ startAgyPeerMcp: mocks.startPeerMcp }))
 vi.mock('@/agent/sessionFactory', () => ({ bootstrapSession: mocks.bootstrap, bootstrapExistingSession: mocks.existing }))
 vi.mock('@/modules/common/agyModels', () => ({ listAgyModels: mocks.listModels }))
 vi.mock('@/agent/runnerLifecycle', () => ({
-    createRunnerLifecycle: (options: { onBeforeClose: () => Promise<void> }) => {
-        mocks.registerLifecycle(options)
-        return {
-            registerProcessHandlers: vi.fn(), cleanupAndExit: mocks.cleanup, markCrash: mocks.markCrash, setSessionEndReason: vi.fn(),
-        }
-    },
+    createRunnerLifecycle: () => ({
+        registerProcessHandlers: vi.fn(), cleanupAndExit: mocks.cleanup, markCrash: mocks.markCrash, setSessionEndReason: vi.fn(),
+    }),
     createModeChangeHandler: () => vi.fn(),
 }))
 vi.mock('@/claude/registerKillSessionHandler', () => ({ registerKillSessionHandler: vi.fn() }))
@@ -56,7 +48,6 @@ describe('runAgy model and effort config', () => {
     })
     beforeEach(() => {
         vi.resetAllMocks()
-        mocks.startPeerMcp.mockResolvedValue(null)
         type Delivery = { message: { content: { text: string } }; localId?: string }
         const pending: Delivery[] = []
         let onMessage: ((message: Delivery['message'], localId?: string) => void) | undefined
@@ -77,8 +68,8 @@ describe('runAgy model and effort config', () => {
                 onCancelQueuedMessage: mocks.onCancelQueuedMessage,
                 onRetryQueuedMessage: vi.fn(),
                 sendSessionEvent: vi.fn(),
-                sendAgentMessage: mocks.sendAgentMessage,
-                emitMessagesConsumed: mocks.consumed,
+                sendAgentMessage: vi.fn(),
+                emitMessagesConsumed: vi.fn(),
                 rpcHandlerManager: { registerHandler: mocks.registerHandler },
             },
         }
@@ -88,44 +79,16 @@ describe('runAgy model and effort config', () => {
     })
 
     it.each([false, true])('normalizes launch/resume selection (existing=%s)', async (existing) => {
-        const bridge = { directory: '/tmp/agy-peer-test', stop: vi.fn() }
-        mocks.startPeerMcp.mockResolvedValue(bridge)
         await runAgy({
             model: 'gemini-4-argon-medium', effort: 'high', workingDirectory: '/tmp',
             ...(existing ? { existingSessionId: 'hub-session', resumeSessionId: 'brain-session' } : {}),
         })
         expect(mocks.loop).toHaveBeenCalledWith(expect.objectContaining({
-            model: 'gemini-4-argon', effort: 'high', peerMcpDirectory: bridge.directory,
+            model: 'gemini-4-argon', effort: 'high',
         }))
-        expect(mocks.startPeerMcp).toHaveBeenCalledWith(expect.anything(), '/tmp')
-        await mocks.registerLifecycle.mock.calls[0]![0].onBeforeClose()
-        expect(bridge.stop).toHaveBeenCalledOnce()
         if (!existing) {
             expect(mocks.bootstrap).toHaveBeenCalledWith(expect.objectContaining({ model: 'gemini-4-argon-medium', effort: 'high' }))
         }
-    })
-
-    it('closes a pending peer bridge without launching agy after shutdown', async () => {
-        const bridge = { directory: '/tmp/agy-peer-test', stop: vi.fn() }
-        let finishSetup!: (value: typeof bridge) => void
-        mocks.startPeerMcp.mockReturnValue(new Promise(resolve => { finishSetup = resolve }))
-        const run = runAgy({ workingDirectory: '/tmp' })
-        await vi.waitFor(() => expect(mocks.startPeerMcp).toHaveBeenCalledOnce())
-        const close = mocks.registerLifecycle.mock.calls[0]![0].onBeforeClose()
-        finishSetup(bridge)
-        await Promise.all([run, close])
-        expect(bridge.stop).toHaveBeenCalledOnce()
-        expect(mocks.loop).not.toHaveBeenCalled()
-    })
-
-    it('opens the native session and reports a peer MCP startup failure', async () => {
-        mocks.startPeerMcp.mockRejectedValue(new Error('could not listen'))
-        await runAgy({ workingDirectory: '/tmp' })
-        const { session } = await mocks.bootstrap.mock.results[0]!.value
-        expect(session.sendSessionEvent).toHaveBeenCalledWith({
-            type: 'error', message: expect.stringContaining('could not listen'),
-        })
-        expect(mocks.loop).toHaveBeenCalledWith(expect.objectContaining({ peerMcpDirectory: undefined }))
     })
 
     it.each([false, true])('bootstraps before a slow catalog, buffers early input, and orders RPC after initialization (existing=%s)', async (existing) => {
@@ -220,6 +183,33 @@ describe('runAgy model and effort config', () => {
         expect(mocks.cleanup).toHaveBeenCalledOnce()
     })
 
+    it('serializes overlapping SetSessionConfig RPC calls in arrival order', async () => {
+        let resolveFirst!: (response: { success: true; availableModels: typeof catalog }) => void
+        mocks.loop.mockImplementation(async ({ messageQueue }: { messageQueue: MessageQueue2<AgyMode> }) => {
+            const handler = getConfigHandler()
+            mocks.listModels
+                .mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve }))
+                .mockResolvedValueOnce({ success: true, availableModels: catalog })
+
+            const first = handler({ model: 'gemini-4-argon-high' })
+            const second = handler({ effort: 'max' })
+            await vi.waitFor(() => expect(mocks.listModels).toHaveBeenCalledTimes(2))
+            await Promise.resolve()
+            // Second config request must wait for the first to finish before probing.
+            expect(mocks.listModels).toHaveBeenCalledTimes(2)
+            resolveFirst({ success: true, availableModels: catalog })
+
+            await expect(first).resolves.toEqual({ applied: { model: 'gemini-4-argon', effort: 'high' } })
+            await expect(second).resolves.toEqual({ applied: { model: 'gemini-4-argon', effort: 'max' } })
+            expect(mocks.listModels).toHaveBeenCalledTimes(3)
+
+            mocks.onUserMessage.mock.calls[0]![0]({ content: { text: 'after overlapping config' } }, 'first')
+            expect((await messageQueue.waitForMessagesAndGetAsString())?.mode)
+                .toMatchObject({ model: 'gemini-4-argon', effort: 'max' })
+        })
+        await runAgy({ model: 'gemini-4-argon-medium', workingDirectory: '/tmp' })
+    })
+
     it('rejects an invalid RPC effort before changing runtime state', async () => {
         mocks.loop.mockImplementation(async ({ messageQueue }: { messageQueue: MessageQueue2<AgyMode> }) => {
             await expect(getConfigHandler()({ model: 'gpt-oss-120b-medium', effort: 'extreme' }))
@@ -231,104 +221,15 @@ describe('runAgy model and effort config', () => {
         await runAgy({ model: 'gemini-4-argon-medium', workingDirectory: '/tmp' })
     })
 
-    it('honors explicit steer intent and formats attachments while ordinary sends stay queued', async () => {
-        const steer = vi.fn(async () => ({ steered: true }))
-        mocks.loop.mockImplementation(async ({ messageQueue, onSessionReady }) => {
-            onSessionReady({ setPermissionMode: vi.fn(), setModel: vi.fn(), setEffort: vi.fn(), pushKeepAlive: vi.fn(), steerQueuedMessage: steer })
-            const send = mocks.onUserMessage.mock.calls[0]![0]
-            send({ content: { text: 'ordinary' }, meta: { deliveryMode: 'queue' } }, 'queued')
-            send({ content: { text: 'follow this', attachments: [{ path: '/tmp/input.txt' }] }, meta: { deliveryMode: 'steer' } }, 'guide')
-            expect(steer).toHaveBeenCalledExactlyOnceWith('guide')
-            expect(messageQueue.peekByLocalId('guide')?.message).toBe('@/tmp/input.txt\n\nfollow this')
-            expect(messageQueue.peekByLocalId('queued')?.message).toBe('ordinary')
-        })
-        await runAgy({ workingDirectory: '/tmp' })
-    })
-
-    it('isolates commands from neighboring prompts and never steers a command into an active turn', async () => {
-        const steer = vi.fn(async () => ({ steered: true }))
-        mocks.loop.mockImplementation(async ({ messageQueue, onSessionReady }) => {
-            onSessionReady({ setPermissionMode: vi.fn(), setModel: vi.fn(), setEffort: vi.fn(), pushKeepAlive: vi.fn(), steerQueuedMessage: steer })
+    it('isolates /swarm board commands from neighboring prompts', async () => {
+        mocks.loop.mockImplementation(async ({ messageQueue }: { messageQueue: MessageQueue2<AgyMode> }) => {
             const send = mocks.onUserMessage.mock.calls[0]![0]
             send({ content: { text: 'before' } }, 'before')
-            send({ content: { text: '/usage', attachments: [{ path: '/tmp/input.txt' }] }, meta: { deliveryMode: 'steer' } }, 'usage')
+            send({ content: { text: '/swarm board' } }, 'board')
             send({ content: { text: 'after' } }, 'after')
             expect((await messageQueue.waitForMessagesAndGetAsString())?.message).toBe('before')
-            expect(await messageQueue.waitForMessagesAndGetAsString()).toMatchObject({ message: '/usage', isolate: true })
+            expect(await messageQueue.waitForMessagesAndGetAsString()).toMatchObject({ message: '/swarm board', isolate: true })
             expect((await messageQueue.waitForMessagesAndGetAsString())?.message).toBe('after')
-            expect(steer).not.toHaveBeenCalled()
-        })
-        await runAgy({ workingDirectory: '/tmp' })
-    })
-
-    it('applies a configuration command before later input while preserving earlier snapshots and images', async () => {
-        mocks.loop.mockImplementation(async ({ messageQueue }) => {
-            const send = mocks.onUserMessage.mock.calls[0]![0]
-            send({ content: { text: 'before' } }, 'before')
-            send({ content: { text: '/effort max' } }, 'effort')
-            send({ content: { text: 'after', attachments: [
-                { id: 'shot', filename: 'shot.png', mimeType: 'image/png', size: 12, path: '/uploads/shot.png' },
-            ] } }, 'after')
-            expect(await messageQueue.waitForMessagesAndGetAsString()).toMatchObject({ message: 'before', mode: { effort: 'medium' } })
-            expect(await messageQueue.waitForMessagesAndGetAsString()).toMatchObject({
-                message: '@/uploads/shot.png\n\nafter',
-                mode: { effort: 'max', imageAttachments: [{ path: '/uploads/shot.png', mimeType: 'image/png', filename: 'shot.png' }] },
-            })
-            expect(mocks.consumed).toHaveBeenCalledWith(['effort'], { clearQueuedThinkingGrace: true })
-            expect(mocks.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('effort: max') }))
-        })
-        await runAgy({ model: 'gemini-4-argon-medium', workingDirectory: '/tmp' })
-    })
-
-    it('sends /plan task as an isolated native Plan prompt with its image', async () => {
-        mocks.loop.mockImplementation(async ({ messageQueue }) => {
-            mocks.onUserMessage.mock.calls[0]![0]({ content: { text: '/plan research the API', attachments: [
-                { id: 'diagram', filename: 'diagram.webp', mimeType: 'image/webp', size: 20, path: '/uploads/diagram.webp' },
-            ] } }, 'plan')
-            expect(await messageQueue.waitForMessagesAndGetAsString()).toMatchObject({
-                message: '@/uploads/diagram.webp\n\nresearch the API', isolate: true,
-                mode: { permissionMode: 'plan', imageAttachments: [{ path: '/uploads/diagram.webp', mimeType: 'image/webp', filename: 'diagram.webp' }] },
-            })
-            expect(mocks.consumed).not.toHaveBeenCalled()
-        })
-        await runAgy({ workingDirectory: '/tmp' })
-    })
-
-    it('keeps slash-prefixed Plan tasks out of both HAPI and native command dispatch', async () => {
-        mocks.loop.mockImplementation(async ({ messageQueue }) => {
-            mocks.onUserMessage.mock.calls[0]![0]({ content: { text: '/plan /clear' } }, 'plan')
-            const batch = await messageQueue.waitForMessagesAndGetAsString()
-            expect(batch?.mode.permissionMode).toBe('plan')
-            expect(batch?.message).toContain('/clear')
-            expect(batch?.message).not.toMatch(/^\s*\//)
-        })
-        await runAgy({ workingDirectory: '/tmp' })
-    })
-
-    it('allows cancelling input waiting behind a slow config command', async () => {
-        let release!: () => void
-        const blocked = new Promise<void>(resolve => { release = resolve })
-        mocks.loop.mockImplementation(async ({ messageQueue }) => {
-            mocks.listModels.mockImplementationOnce(async () => { await blocked; return { success: true, availableModels: catalog } })
-            const send = mocks.onUserMessage.mock.calls[0]![0]
-            send({ content: { text: '/effort max' } }, 'effort')
-            send({ content: { text: 'cancel this' } }, 'later')
-            expect(mocks.onCancelQueuedMessage.mock.calls[0]![0]('later')).toBe(true)
-            release()
-            await vi.waitFor(() => expect(mocks.consumed).toHaveBeenCalledWith(['effort'], { clearQueuedThinkingGrace: true }))
-            expect(messageQueue.size()).toBe(0)
-        })
-        await runAgy({ model: 'gemini-4-argon-medium', workingDirectory: '/tmp' })
-    })
-
-    it('preserves in-flight cancel results from a batch awaiting native receipt', async () => {
-        mocks.loop.mockImplementation(async ({ messageQueue }: { messageQueue: MessageQueue2<AgyMode> }) => {
-            mocks.onUserMessage.mock.calls[0]![0]({ content: { text: 'native input' } }, 'one')
-            const batch = await messageQueue.waitForDeferredBatch()
-            expect(mocks.onCancelQueuedMessage.mock.calls[0]![0]('one')).toBe('in-flight')
-            expect(mocks.consumed).not.toHaveBeenCalled()
-            messageQueue.releaseBatch(batch!)
-            expect(mocks.onCancelQueuedMessage.mock.calls[0]![0]('one')).toBe(false)
         })
         await runAgy({ workingDirectory: '/tmp' })
     })

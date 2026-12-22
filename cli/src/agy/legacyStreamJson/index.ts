@@ -3,8 +3,8 @@
  * whose version cannot be read, and an `agy acp` that fails to start.
  *
  * Removal: when agy < 1.5.0 is no longer supported, delete this directory and
- * its branches in ../agyRemoteLauncher.ts. Move agyMessageText first: the
- * native terminal driver's ApiSessionClient still uses its request parser.
+ * its branches in ../agyRemoteLauncher.ts. Move agyMessageText first:
+ * ApiSessionClient still uses its request parser.
  * Rendering of stored agy transcripts in the web and native apps does not
  * depend on this directory.
  */

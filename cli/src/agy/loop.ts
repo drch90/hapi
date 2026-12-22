@@ -2,14 +2,13 @@ import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { logger } from '@/ui/logger';
 import { runLocalRemoteSession } from '@/agent/loopBase';
 import { AgySession } from './session';
-import { agyPtyDriver } from './pty/agyPtyDriver';
+import { agyRemoteLauncher } from './agyRemoteLauncher';
 import { ApiClient, ApiSessionClient } from '@/lib';
 import type { AgyMode, PermissionMode } from './types';
 import type { SessionEffort, SessionModel } from '@/api/types';
 
 interface AgyLoopOptions {
     path: string;
-    peerMcpDirectory?: string;
     startingMode?: 'local' | 'remote';
     startedBy?: 'runner' | 'terminal';
     onModeChange: (mode: 'local' | 'remote') => void;
@@ -59,7 +58,7 @@ export async function agyLoop(opts: AgyLoopOptions): Promise<void> {
             logger.debug('[agy-loop] Local mode not supported; switching to remote');
             return 'switch';
         },
-        runRemote: session => agyPtyDriver(session, opts.peerMcpDirectory),
+        runRemote: agyRemoteLauncher,
         onSessionReady: opts.onSessionReady
     });
 }

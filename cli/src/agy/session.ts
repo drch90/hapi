@@ -4,7 +4,6 @@ import { AgentSessionBase } from '@/agent/sessionBase';
 import type { AgyMode, PermissionMode } from './types';
 import type { LocalLaunchExitReason } from '@/agent/localLaunchPolicy';
 import type { SessionEffort, SessionModel } from '@/api/types';
-import type { AgySteerResult } from './steering';
 
 type LocalLaunchFailure = {
     message: string;
@@ -12,14 +11,13 @@ type LocalLaunchFailure = {
 };
 
 /**
- * Remote agy session backed by the persistent native interactive terminal.
- * Queued messages are acknowledged only after native input admission.
+ * The remote launchers acknowledge a queued message once delivery is confirmed
+ * (or once `session/prompt` is dispatched over ACP), so the queue does not
+ * acknowledge on dequeue.
  */
 export class AgySession extends AgentSessionBase<AgyMode> {
     readonly startedBy: 'runner' | 'terminal';
     localLaunchFailure: LocalLaunchFailure | null = null;
-    steerQueuedMessage: ((localId: string) => Promise<AgySteerResult>) | null = null;
-    applyConfig: ((mode: AgyMode) => Promise<void>) | null = null;
 
     constructor(opts: {
         api: ApiClient;
@@ -74,9 +72,6 @@ export class AgySession extends AgentSessionBase<AgyMode> {
     setEffort = (effort: SessionEffort): void => {
         this.effort = effort;
     };
-
-    getConfig = (): AgyMode => ({ permissionMode: (this.permissionMode as PermissionMode | undefined) ?? 'request-review',
-        model: this.model, effort: this.effort });
 
     recordLocalLaunchFailure = (message: string, exitReason: LocalLaunchExitReason): void => {
         this.localLaunchFailure = { message, exitReason };

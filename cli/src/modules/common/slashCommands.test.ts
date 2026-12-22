@@ -1,4 +1,3 @@
-import { AGY_ACP_FALLBACK_COMMANDS } from '@hapi/protocol/slashCommands'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -80,12 +79,25 @@ describe('listSlashCommands', () => {
         expect(command?.description).toBe('Global only')
     })
 
-    it('offers supported Antigravity commands without inheriting Claude commands', async () => {
+    it('offers supported Antigravity ACP commands without inheriting Claude commands', async () => {
         await writeFile(join(claudeConfigDir, 'commands', 'claude-only.md'), 'Claude command')
         const names = (await listSlashCommands('agy', projectDir)).map(command => command.name)
-        expect(names).toEqual(expect.arrayContaining(['help', 'usage', 'context', 'compact', 'clear', 'model', 'effort', 'plan', 'permissions']))
+        expect(names).toEqual(expect.arrayContaining([
+            'goal',
+            'compact',
+            'usage',
+            'schedule',
+            'browser',
+            'plan',
+            'grill-me',
+            'teamwork',
+            'learn',
+            'boost',
+            'swarm',
+        ]))
         expect(names).not.toContain('claude-only')
         expect(names).not.toContain('doctor')
+        expect(names).not.toContain('cost')
         expect(names).not.toContain('stats')
     })
 
@@ -316,25 +328,5 @@ describe('listSlashCommands', () => {
         expect(names).not.toContain('fix-issue')
         expect(commands.find((command) => command.name === 'rubber-duck')?.source).toBe('builtin')
         expect(commands.find((command) => command.name === 'plan')?.source).toBe('builtin')
-    })
-
-    it('keeps the ACP fallback catalog separate from native-terminal commands', () => {
-        const commands = AGY_ACP_FALLBACK_COMMANDS
-        const names = commands.map((command) => command.name)
-
-        expect(names).toEqual(expect.arrayContaining([
-            'goal',
-            'compact',
-            'schedule',
-            'browser',
-            'plan',
-            'grill-me',
-            'teamwork',
-            'learn',
-            'boost',
-            'swarm',
-        ]))
-        expect(names).not.toContain('doctor')
-        expect(names).not.toContain('cost')
     })
 })

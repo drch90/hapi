@@ -4,7 +4,7 @@ import type { RawJSONLines } from '@/claude/types';
 import { statSync, watch, type BigIntStats, type FSWatcher } from 'node:fs';
 import { RPC_METHODS, splitAgyModelSelection } from '@hapi/protocol';
 import type { PermissionMode as ProtocolPermissionMode } from '@hapi/protocol/types';
-import { AGY_ACP_FALLBACK_COMMANDS, mergeSlashCommands } from '@hapi/protocol/slashCommands';
+import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
 import { logger } from '@/ui/logger';
 import { hashObject } from '@/utils/deterministicJson';
 import { RemoteModeDisplay } from '@/ui/ink/RemoteModeDisplay';
@@ -14,6 +14,7 @@ import { createAcpSessionTitleSync, registerAcpSessionTitleSync, type AcpSession
 import type { AgentMessage, FormElicitationRequest, FormElicitationResponse, McpServerStdio, PermissionRequest, PromptContent } from '@/agent/types';
 import { formatAcpImageEchoToken, type AcpAvailableCommand, type AcpSdkBackend } from '@/agent/backends/acp';
 import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
+import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
 import { buildHapiMcpBridge, type HapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
 import { AcpPermissionHandler } from '@/modules/common/permission/AcpPermissionHandler';
 import type { AutoApprovalDecision } from '@/modules/common/permission/BasePermissionHandler';
@@ -54,7 +55,7 @@ import { AGY_SIGN_IN_REQUIRED_MESSAGE } from './agySignIn';
 import { probeAgySignIn } from '@/modules/common/agyModels';
 import { createAgyAcpBackend } from './utils/agyAcpBackend';
 import { buildAgyPromptContent } from './utils/agyPromptContent';
-import { AGY_SAFE_HAPI_MCP_TOOLS, getAgySystemPromptAppend } from './utils/systemPrompt';
+import { AGY_SAFE_HAPI_MCP_TOOLS, getAgyHapiMcpTools, getAgySystemPromptAppend } from './utils/systemPrompt';
 import { applyAgySessionTitleFallback } from './agySessionTitle';
 import { readAgyConversationTitle } from './agyNativeTitle';
 import {
@@ -85,7 +86,7 @@ const REACTIVE_MAX_IDLE_MS = 10 * 60_000;
 export function agyAcpModeForPermission(mode: PermissionMode | undefined): string {
     switch (mode) {
         case 'auto':
-            throw new Error('Antigravity Auto requires the native terminal driver');
+            return 'auto';
         case 'acceptEdits':
             return 'accept-edits';
         case 'plan':
@@ -95,6 +96,15 @@ export function agyAcpModeForPermission(mode: PermissionMode | undefined): strin
         case undefined:
             return 'default';
     }
+}
+
+function hasBillableAgyUsage(usage: UsageMessage): boolean {
+    return usage.inputTokens > 0
+        || usage.outputTokens > 0
+        || (usage.totalTokens ?? 0) > 0
+        || (usage.thoughtTokens ?? 0) > 0
+        || (usage.cacheReadTokens ?? 0) > 0
+        || (usage.cacheCreationTokens ?? 0) > 0;
 }
 
 /**
@@ -351,6 +361,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private readonly reactiveTimings: AgyReactiveTimingConfig;
     private happyServer: HapiMcpBridge['server'] | null = null;
     private acpMcpServers: McpServerStdio[] = [];
+    private hapiMcpTools: readonly HapiMcpToolName[] = AGY_SAFE_HAPI_MCP_TOOLS;
     private titleSync: AcpSessionTitleController | null = null;
     private turnSettled: Promise<void> | null = null;
     // Option labels each question card showed, by agy tool call id.
@@ -419,6 +430,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private hasReceivedAvailableCommands = false;
     private cachedAvailableCommands: AcpAvailableCommand[] = [];
     private readonly availableCommandsWaiters: Array<() => void> = [];
+    private lastContextUsageKey: string | null = null;
 
     constructor(session: AgySession, opts: {
         createBackend?: () => AcpSdkBackend;
@@ -483,11 +495,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         );
         const titleSync = createAcpSessionTitleSync(session.client);
         this.titleSync = titleSync;
+        this.hapiMcpTools = getAgyHapiMcpTools();
         const { server: happyServer, mcpServers } = await this.buildMcpBridge(session.client, {
             onChangeTitle: () => titleSync.markManualTitle(),
             workingDirectory: session.path,
             skillLookup: { workingDirectory: session.path, flavor: 'agy' },
-            enabledTools: AGY_SAFE_HAPI_MCP_TOOLS
+            enabledTools: this.hapiMcpTools
         });
         this.happyServer = happyServer;
         this.acpMcpServers = toAcpMcpServers(mcpServers);
@@ -799,8 +812,11 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         return {
             antigravity: {
                 systemPrompt: {
-                    append: getAgySystemPromptAppend(AGY_SAFE_HAPI_MCP_TOOLS)
-                }
+                    append: getAgySystemPromptAppend(this.hapiMcpTools)
+                },
+                ...(this.acpMcpServers.some((server) => server.name === 'hapi')
+                    ? { eagerMcpServers: ['hapi'] }
+                    : {})
             }
         };
     }
@@ -1047,7 +1063,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             }
         }
         const baseCommands = await listSlashCommands('agy', this.session.path)
-            .catch(() => []);
+            .catch(() => getBuiltinSlashCommands('agy'));
         const negotiated: SlashCommand[] = this.cachedAvailableCommands.map((command) => ({
             name: command.name,
             description: command.description,
@@ -1055,11 +1071,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         }));
         return {
             success: true,
-            commands: mergeSlashCommands([
-                ...AGY_ACP_FALLBACK_COMMANDS,
-                ...baseCommands.filter((command) => command.source !== 'builtin'),
-                ...negotiated
-            ])
+            commands: mergeSlashCommands([...baseCommands, ...negotiated])
         };
     }
 
@@ -1107,6 +1119,13 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             backend.setAvailableCommandsUpdateListener?.((_sessionId, commands) => {
                 this.recordAvailableCommands(commands);
             });
+            let startupContextUsage: UsageMessage | null = null;
+            let sessionBound = false;
+            backend.setUsageUpdateListener?.((message) => {
+                if (message.type !== 'usage') return;
+                if (sessionBound) this.forwardContextUsage(message);
+                else startupContextUsage = message;
+            });
             backend.setUserMessageChunkListener((text) => this.handleUserEcho(text));
             backend.onStderrError((error) => {
                 logger.debug('[agy-acp] stderr error', error);
@@ -1147,6 +1166,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 throw new Error('ACP start aborted');
             }
             if (!acpSessionId) {
+                // Discard any usage_update emitted by a failed resume attempt.
+                startupContextUsage = null;
                 acpSessionId = await backend.newSession({
                     cwd: session.path,
                     mcpServers: this.acpMcpServers,
@@ -1166,8 +1187,19 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 this.lastTranscriptStepIndex = -1;
                 this.pausedWakeupStepIndex = null;
                 this.lastTurnTranscriptState = null;
+                this.lastContextUsageKey = null;
             }
             this.acpSessionId = acpSessionId;
+            const reported = backend.getSessionModelsMetadata(acpSessionId)?.currentModelId ?? null;
+            this.currentModelId = reported;
+            // After a relaunch the resumed conversation reports the switched
+            // model, not agy's default, so keep the first value.
+            if (this.defaultModelId === null) this.defaultModelId = reported;
+            sessionBound = true;
+            if (startupContextUsage) {
+                this.forwardContextUsage(startupContextUsage);
+                startupContextUsage = null;
+            }
             const reportedCommands = backend.getAvailableCommands?.(acpSessionId) ?? [];
             if (reportedCommands.length > 0) {
                 this.recordAvailableCommands(reportedCommands);
@@ -1182,12 +1214,6 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 }
                 if (existingTitle) applyAgySessionTitleFallback(session.client, existingTitle);
             }
-
-            const reported = backend.getSessionModelsMetadata(acpSessionId)?.currentModelId ?? null;
-            this.currentModelId = reported;
-            // After a relaunch the resumed conversation reports the switched
-            // model, not agy's default, so keep the first value.
-            if (this.defaultModelId === null) this.defaultModelId = reported;
 
             this.permissionHandler = new AcpPermissionHandler(
                 session.client,
@@ -1278,6 +1304,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     /** Stops a backend for good: late permission requests are cancelled, not approved. */
     private async retireBackend(backend: AcpSdkBackend): Promise<void> {
         backend.setAvailableCommandsUpdateListener?.(null);
+        backend.setUsageUpdateListener?.(null);
         backend.onPermissionRequest((request) => {
             void backend.respondToPermission(request.sessionId, request, { outcome: 'cancelled' });
         });
@@ -1831,7 +1858,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                         // Answered after its turn ended: the turn's summary is already
                         // out, and a second one would read as another turn.
                         if (this.turn !== turn) return;
-                        turn.usage = addAgyUsage(turn.usage, usage);
+                        this.forwardContextUsage(usage);
+                        if (hasBillableAgyUsage(usage)) {
+                            turn.usage = addAgyUsage(turn.usage, usage);
+                        }
                     }
                 }
             );
@@ -2149,10 +2179,30 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         return { message, suppressForward: false };
     }
 
+    private forwardContextUsage(usage: UsageMessage): void {
+        if (usage.contextTokens === undefined && usage.contextWindow === undefined) return;
+        const key = JSON.stringify([this.acpSessionId, usage.contextTokens ?? null, usage.contextWindow ?? null]);
+        if (key === this.lastContextUsageKey) return;
+        this.lastContextUsageKey = key;
+        // Context occupancy is not another billable request: zero token totals
+        // let clients update the context indicator while the hub ignores it for billing.
+        const converted = convertAgentMessage({
+            type: 'usage',
+            inputTokens: 0,
+            outputTokens: 0,
+            contextTokens: usage.contextTokens,
+            contextWindow: usage.contextWindow
+        }, this.currentModelId);
+        if (converted) this.session.sendAgentMessage(converted);
+    }
+
     private handleTurnUpdate(turn: AgyTurn, message: AgentMessage): void {
         switch (message.type) {
             case 'usage':
-                turn.usage = addAgyUsage(turn.usage, message);
+                this.forwardContextUsage(message);
+                if (hasBillableAgyUsage(message)) {
+                    turn.usage = addAgyUsage(turn.usage, message);
+                }
                 return;
             case 'turn_complete':
                 turn.stopReason = message.stopReason;
@@ -2559,6 +2609,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.permissionHandler = null;
         const backend = this.backend;
         this.backend = null;
+        backend?.setAvailableCommandsUpdateListener?.(null);
+        backend?.setUsageUpdateListener?.(null);
         try {
             await this.disconnectBackend(backend);
         } finally {

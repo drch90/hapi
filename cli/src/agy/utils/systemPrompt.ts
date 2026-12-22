@@ -1,22 +1,32 @@
 import { buildSessionCitationSteerInstruction, SESSION_CITATION_DISABLED_STEER } from '@hapi/protocol/sessionCitation';
 import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
-import { isPeerToolsDisabled } from '@/modules/common/peerTools';
+import { isPeerToolsDisabled, PEER_TOOL_NAMES } from '@/modules/common/peerTools';
 import { SKILL_LOOKUP_INSTRUCTION } from '@/modules/common/skillLookupInstruction';
 import { withSessionJobInstruction } from '@/modules/common/sessionJobInstruction';
 import { withSessionSummaryInstruction } from '@/modules/common/sessionSummaryInstruction';
 
 /**
- * Self-session HAPI MCP tools safe to expose on Antigravity runtimes that can
- * invoke ACP-supplied MCP tools in default mode without requesting permission.
- * Excludes cross-session peer tools (`list_peers`, `ping_peer`, `inspect_peer`,
- * `spawn_peer`), metadata/external-ref mutations (`link_pr`), and arbitrary
- * local media readers (`display_*`).
+ * Self-session HAPI MCP tools safe to auto-approve on Antigravity ACP without
+ * prompting the user. Cross-session peer tools (`list_peers`, `ping_peer`,
+ * `inspect_peer`, `spawn_peer`), metadata/external-ref mutations (`link_pr`),
+ * and arbitrary local media readers (`display_*`) are never auto-approved here.
  */
 export const AGY_SAFE_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
     'change_title',
     'session_job',
     'skill_lookup'
 ] as const;
+
+/**
+ * HAPI MCP tools exposed to Antigravity ACP sessions. Includes the four
+ * cross-session peer tools unless `HAPI_DISABLE_PEER_TOOLS` is enabled.
+ */
+export function getAgyHapiMcpTools(env: NodeJS.ProcessEnv = process.env): readonly HapiMcpToolName[] {
+    if (isPeerToolsDisabled(env)) {
+        return AGY_SAFE_HAPI_MCP_TOOLS;
+    }
+    return [...AGY_SAFE_HAPI_MCP_TOOLS, ...PEER_TOOL_NAMES];
+}
 
 const SESSION_CITATION_CLI_STEER = buildSessionCitationSteerInstruction({
     inspectTool: '`hapi inspect-peer <id>`',

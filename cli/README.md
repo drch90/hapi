@@ -38,11 +38,9 @@ Choose a supported coding agent from your terminal and control its sessions remo
 - `hapi grok` - Start Grok Build mode. See `src/grok/runGrok.ts`.
 - `hapi copilot` - Start GitHub Copilot mode.
 - `hapi kimi` - Start Kimi mode.
-- `hapi agy` - Start Antigravity through its native interactive terminal (agy 1.5.2+, remote-only). Supports queued-message Steer and explicit Send & steer. Clients that follow the Hub default use its Queue/Steer preference for follow-up messages.
-  Choose `request-review`, native intelligent `auto`, `plan`, or `always-proceed` at launch or in session settings. Unresolved native permissions appear in HAPI's approval UI.
-  HAPI prewarms and reuses the process, streams replies, and confirms input from the native conversation database. Model/effort or bypass changes restart the same conversation; ordinary mode changes use native mode cycling.
-  Use `/help`, `/usage` (`/quota`), `/context`, `/compact`, `/clear` (`/new`), `/status`, `/model`, `/effort`, `/plan`, `/auto`, `/default`, and `/permissions`. `/clear` starts new native context while retaining HAPI chat history. Configuration commands use the same session settings as the UI; `/plan <task>` submits that task in Plan mode.
-  Context occupancy and model quotas come from native status snapshots. Context snapshots update after resume and after replies, including delayed final updates, and do not count as additional billable tokens. Other terminal-only commands return an explicit unsupported-command response.
+- `hapi agy` - Start Antigravity over ACP (`agy acp`, agy 1.5.0+, remote-only, with stream-json fallback for older builds). Supports queued-message Steer and explicit Send & steer. Clients that follow the Hub default use its Queue/Steer preference for follow-up messages.
+  Choose `request-review`, native `auto`, `plan`, or `always-proceed` at launch or in session settings. Mode, model, and effort changes apply between turns over ACP without restarting the process. Unresolved permission requests and `ask_question` prompts appear in HAPI's UI.
+  Slash commands and skills are negotiated via ACP `available_commands_update` (including `/compact`, `/usage`, `/plan`, `/goal`, `/swarm`). Context window updates flow from ACP `usage_update` notifications without adding billable tokens.
 - `hapi pi` - Start Pi mode (remote-only).
 - `hapi opencode` - Start OpenCode mode via ACP. See `src/opencode/runOpencode.ts`.
   Note: OpenCode supports local and remote modes; local mode streams via OpenCode plugins.

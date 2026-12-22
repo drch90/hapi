@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
-import { AGY_SAFE_HAPI_MCP_TOOLS, getAgySystemPromptAppend } from './systemPrompt';
+import { AGY_SAFE_HAPI_MCP_TOOLS, getAgyHapiMcpTools, getAgySystemPromptAppend } from './systemPrompt';
 
 function makeRealSessionClient(sessionId = 'agy-session-1'): ApiSessionClient {
     return {
@@ -56,7 +56,39 @@ describe('getAgySystemPromptAppend & server-side AGY HAPI MCP bridge boundary', 
         expect(prompt).toContain('Session jobs (`hapi job run`)');
     });
 
-    it('exposes only AGY_SAFE_HAPI_MCP_TOOLS on the real HTTP/stdio HAPI MCP bridge', async () => {
+    it('exposes safe and peer tools on the HAPI MCP bridge by default and drops peer tools when HAPI_DISABLE_PEER_TOOLS is set', async () => {
+        expect(getAgyHapiMcpTools({})).toEqual([
+            'change_title',
+            'session_job',
+            'skill_lookup',
+            'list_peers',
+            'ping_peer',
+            'inspect_peer',
+            'spawn_peer'
+        ]);
+        expect(getAgyHapiMcpTools({ HAPI_DISABLE_PEER_TOOLS: '1' })).toEqual(AGY_SAFE_HAPI_MCP_TOOLS);
+
+        const bridge = await buildHapiMcpBridge(makeRealSessionClient(), {
+            workingDirectory: process.cwd(),
+            skillLookup: { workingDirectory: process.cwd(), flavor: 'agy' },
+            enabledTools: getAgyHapiMcpTools({})
+        });
+        cleanups.push(bridge.server.stop);
+
+        const toolsArgIdx = bridge.mcpServers.hapi.args.indexOf('--tools');
+        expect(toolsArgIdx).toBeGreaterThanOrEqual(0);
+        expect(bridge.mcpServers.hapi.args[toolsArgIdx + 1]?.split(',').sort()).toEqual([
+            'change_title',
+            'inspect_peer',
+            'list_peers',
+            'ping_peer',
+            'session_job',
+            'skill_lookup',
+            'spawn_peer'
+        ]);
+    });
+
+    it('exposes only AGY_SAFE_HAPI_MCP_TOOLS on the real HTTP/stdio HAPI MCP bridge when restricted', async () => {
         const bridge = await buildHapiMcpBridge(makeRealSessionClient(), {
             workingDirectory: process.cwd(),
             skillLookup: { workingDirectory: process.cwd(), flavor: 'agy' },

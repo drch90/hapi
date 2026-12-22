@@ -1,8 +1,8 @@
 import type { PermissionModeOf, Flavors } from '@hapi/protocol/types';
 import type { SessionEffort, SessionModel } from '@/api/types';
 
-// The public native-terminal catalog retains Auto. Upstream ACP/stream-json
-// modules additionally understand acceptEdits; it is not a native-terminal mode.
+// The public catalog exposes request-review, auto, plan, and always-proceed.
+// Upstream ACP/stream-json helpers additionally understand acceptEdits.
 export type PermissionMode = PermissionModeOf<typeof Flavors.agy> | 'acceptEdits';
 
 /** Image attachment metadata traveling with a queued turn until prompt preparation. */

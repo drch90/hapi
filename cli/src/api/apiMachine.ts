@@ -99,7 +99,7 @@ import {
 } from '@hapi/protocol/usageQuery'
 import { UsageQueryService } from '@/usageQuery/service'
 import { getAgentQuotasResponse } from '@/agent/agentQuotas'
-import { readAgyNativeUsage } from '@/agy/pty/nativeUsage'
+import { readAgyNativeUsage } from '@/agy/nativeUsage'
 
 export { normalizeWindowsDriveRoot } from './machinePathPolicy'
 

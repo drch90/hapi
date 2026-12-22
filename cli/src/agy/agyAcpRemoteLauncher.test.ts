@@ -252,6 +252,10 @@ class FakeAgyBackend {
     ): void {
         this.availableCommandsListener = listener;
     }
+    usageUpdateListener: ((msg: AgentMessage) => void) | null = null;
+    setUsageUpdateListener(listener: ((msg: AgentMessage) => void) | null): void {
+        this.usageUpdateListener = listener;
+    }
     echo: ((text: string) => void) | null = null;
     setUserMessageChunkListener(listener: ((text: string) => void) | null): void {
         this.echo = listener;
@@ -1133,6 +1137,113 @@ describe('AgyAcpRemoteLauncher', () => {
                 duration_ms: expect.any(Number)
             }
         });
+    });
+
+    it('forwards ACP context usage_update snapshots as zero-billable token_count without emitting empty round summaries', async () => {
+        const { session, queue, client } = makeSession();
+        const backend = new FakeAgyBackend();
+        backend.promptScripts.push(async (onUpdate) => {
+            onUpdate({ type: 'usage', inputTokens: 0, outputTokens: 0, contextTokens: 42_000, contextWindow: 1_000_000 });
+            onUpdate({ type: 'usage', inputTokens: 0, outputTokens: 0, contextTokens: 42_000, contextWindow: 1_000_000 });
+            onUpdate({ type: 'text', text: 'quota summary' });
+            onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        const { run } = launch(session, [backend]);
+
+        await vi.waitFor(() => expect(client.emitSessionReady).toHaveBeenCalledOnce());
+        backend.usageUpdateListener?.({ type: 'usage', inputTokens: 0, outputTokens: 0, contextTokens: 15_000, contextWindow: 1_000_000 });
+
+        queue.push('/usage', REVIEW, 'u-1');
+        queue.close();
+        await run;
+
+        const sent = client.sendAgentMessage.mock.calls.map(([message]) => message as { type: string; info?: { total?: { inputTokens?: number; outputTokens?: number }; contextTokens?: number; modelContextWindow?: number } });
+        const tokenCounts = sent.filter((message) => message.type === 'token_count');
+        expect(tokenCounts).toHaveLength(2);
+        expect(tokenCounts[0]?.info).toMatchObject({
+            total: { inputTokens: 0, outputTokens: 0 },
+            contextTokens: 15_000,
+            modelContextWindow: 1_000_000
+        });
+        expect(tokenCounts[1]?.info).toMatchObject({
+            total: { inputTokens: 0, outputTokens: 0 },
+            contextTokens: 42_000,
+            modelContextWindow: 1_000_000
+        });
+        expect(roundSummaries(client)).toEqual([]);
+    });
+
+    it('buffers startup usage_update until session and model are bound, deduplicates it, and drops failed resume usage', async () => {
+        const { session, queue, client } = makeSession('agy-conv-existing');
+        const backend = new FakeAgyBackend();
+        backend.resumeSessionGate = async () => {
+            backend.usageUpdateListener?.({ type: 'usage', inputTokens: 0, outputTokens: 0, contextTokens: 25_000, contextWindow: 1_000_000 });
+        };
+        const { run } = launch(session, [backend]);
+
+        await vi.waitFor(() => expect(client.emitSessionReady).toHaveBeenCalledOnce());
+        // Duplicate of the startup usage must be deduplicated after binding.
+        backend.usageUpdateListener?.({ type: 'usage', inputTokens: 0, outputTokens: 0, contextTokens: 25_000, contextWindow: 1_000_000 });
+        queue.close();
+        await run;
+
+        const tokenCounts = client.sendAgentMessage.mock.calls
+            .map(([message]) => message as { type: string; model?: string; info?: { contextTokens?: number; modelContextWindow?: number } })
+            .filter((message) => message.type === 'token_count');
+        expect(tokenCounts).toHaveLength(1);
+        expect(tokenCounts[0]).toMatchObject({
+            type: 'token_count',
+            model: 'gemini-4-argon-medium',
+            info: { contextTokens: 25_000, modelContextWindow: 1_000_000 }
+        });
+
+        // When resumeSession fails and falls back to newSession, stale resume usage is discarded.
+        const fallback = makeSession('agy-conv-missing');
+        const fallbackBackend = new FakeAgyBackend();
+        fallbackBackend.resumeSessionGate = async () => {
+            fallbackBackend.usageUpdateListener?.({ type: 'usage', inputTokens: 0, outputTokens: 0, contextTokens: 99_000, contextWindow: 1_000_000 });
+        };
+        fallbackBackend.resumeError = new Error('session not found');
+        const fallbackRun = launch(fallback.session, [fallbackBackend]).run;
+        await vi.waitFor(() => expect(fallback.client.emitSessionReady).toHaveBeenCalledOnce());
+        fallback.queue.close();
+        await fallbackRun;
+
+        const fallbackTokenCounts = fallback.client.sendAgentMessage.mock.calls
+            .map(([message]) => message as { type: string })
+            .filter((message) => message.type === 'token_count');
+        expect(fallbackTokenCounts).toEqual([]);
+    });
+
+    it('switches agy acp into native auto mode and still surfaces escalated permission requests', async () => {
+        const { session, queue, client } = makeSession();
+        const backend = new FakeAgyBackend();
+        backend.promptScripts.push(async (onUpdate) => {
+            backend.permissionHandler?.({
+                id: 'perm-auto-1',
+                sessionId: 'agy-conv-new',
+                toolCallId: 'call-cmd-1',
+                title: 'rm -rf /tmp/outside',
+                kind: 'execute',
+                rawInput: { CommandLine: 'rm -rf /tmp/outside' },
+                options: [
+                    { optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' },
+                    { optionId: 'reject_once', kind: 'reject_once', name: 'Reject' }
+                ]
+            });
+            await vi.waitFor(() => expect(Object.keys(agentState(client).requests ?? {})).toContain('perm-auto-1'));
+            const permissionRpc = client.rpcHandlerManager.handlers.get(RPC_METHODS.Permission)!;
+            await permissionRpc({ id: 'perm-auto-1', approved: true, decision: 'approved' });
+            onUpdate({ type: 'text', text: 'done' });
+            onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        queue.push('run command', { permissionMode: 'auto' }, 'auto-1');
+        queue.close();
+
+        await launch(session, [backend]).run;
+
+        expect(backend.setModeCalls).toEqual(['auto']);
+        expect(backend.permissionResponses).toEqual([{ outcome: 'selected', optionId: 'allow_once' }]);
     });
 
     it('restores a prompt agy never started and relaunches after the process dies', async () => {
@@ -2427,6 +2538,7 @@ describe('AgyAcpRemoteLauncher tool cards', () => {
 describe('agy ACP helpers', () => {
     it('maps HAPI permission modes to agy ACP modes', () => {
         expect(agyAcpModeForPermission('request-review')).toBe('default');
+        expect(agyAcpModeForPermission('auto')).toBe('auto');
         expect(agyAcpModeForPermission('always-proceed')).toBe('default');
         expect(agyAcpModeForPermission('acceptEdits')).toBe('accept-edits');
         expect(agyAcpModeForPermission('plan')).toBe('plan');
@@ -3162,7 +3274,15 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         expect(mcpBridgeHarness.calls[0]?.options).toMatchObject({
             workingDirectory: '/tmp/agy-project',
             skillLookup: { workingDirectory: '/tmp/agy-project', flavor: 'agy' },
-            enabledTools: ['change_title', 'session_job', 'skill_lookup']
+            enabledTools: [
+                'change_title',
+                'session_job',
+                'skill_lookup',
+                'list_peers',
+                'ping_peer',
+                'inspect_peer',
+                'spawn_peer'
+            ]
         });
 
         const expectedMcpServers = [{
@@ -3172,14 +3292,14 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
             env: []
         }];
         expect(backend1.newSessionConfigs[0]?.mcpServers).toEqual(expectedMcpServers);
-        const firstMeta = backend1.newSessionConfigs[0]?.meta as { antigravity?: { systemPrompt?: { append?: string } } };
+        const firstMeta = backend1.newSessionConfigs[0]?.meta as {
+            antigravity?: { systemPrompt?: { append?: string }; eagerMcpServers?: string[] };
+        };
+        expect(firstMeta?.antigravity?.eagerMcpServers).toEqual(['hapi']);
         expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('change_title');
         expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('skill_lookup');
         expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('Session jobs (`hapi job run`)');
-        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"spawn_peer"');
-        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"ping_peer"');
-        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"inspect_peer"');
-        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"list_peers"');
+        expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('read it with inspect_peer');
 
         // Calling onChangeTitle locks manual title so native ACP updates cannot overwrite it.
         const bridgeOpts = mcpBridgeHarness.calls[0]?.options as { onChangeTitle?: (title: string) => void };
@@ -3203,13 +3323,43 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
             cwd: '/tmp/agy-project',
             mcpServers: expectedMcpServers,
             meta: expect.objectContaining({
-                antigravity: { systemPrompt: { append: expect.stringContaining('change_title') } }
+                antigravity: expect.objectContaining({
+                    systemPrompt: { append: expect.stringContaining('change_title') },
+                    eagerMcpServers: ['hapi']
+                })
             })
         });
 
         queue.close();
         await run;
         expect(mcpBridgeHarness.stop).toHaveBeenCalledTimes(1);
+    });
+
+    it('drops peer tools from the ACP MCP bridge and system prompt when HAPI_DISABLE_PEER_TOOLS is set', async () => {
+        const previous = process.env.HAPI_DISABLE_PEER_TOOLS;
+        process.env.HAPI_DISABLE_PEER_TOOLS = '1';
+        try {
+            const { session, queue, client } = makeSession();
+            const backend = new FakeAgyBackend();
+            backend.supportsSystemPromptAppend = true;
+            const { run } = launch(session, [backend]);
+            await vi.waitFor(() => expect(client.emitSessionReady).toHaveBeenCalledOnce());
+
+            expect(mcpBridgeHarness.calls[0]?.options).toMatchObject({
+                enabledTools: ['change_title', 'session_job', 'skill_lookup']
+            });
+            const meta = backend.newSessionConfigs[0]?.meta as {
+                antigravity?: { systemPrompt?: { append?: string } };
+            };
+            expect(meta?.antigravity?.systemPrompt?.append).toContain('disabled');
+            expect(meta?.antigravity?.systemPrompt?.append).not.toContain('read it with inspect_peer');
+
+            queue.close();
+            await run;
+        } finally {
+            if (previous === undefined) delete process.env.HAPI_DISABLE_PEER_TOOLS;
+            else process.env.HAPI_DISABLE_PEER_TOOLS = previous;
+        }
     });
 
     it('omits _meta when supportsAntigravitySystemPromptAppend is false and stops happyServer if startBackend fails', async () => {

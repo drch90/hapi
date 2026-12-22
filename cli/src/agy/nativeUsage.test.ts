@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { readAgyNativeUsage } from './nativeUsage'
-import { decodeAgyStep, type AgyNativeStep } from './transcript'
+import { decodeAgyStep, type AgyNativeStep } from './nativeTranscript'
 
 const conversationId = '91a533b7-d0ae-4466-8c1e-9dc5bcf29bac'
 const createdAt = Date.parse('2026-01-01T00:00:00Z')
