@@ -144,6 +144,8 @@ export class AcpSdkBackend implements AgentBackend {
     private permissionHandler: ((request: PermissionRequest) => void) | null = null;
     private stderrErrorHandler: ((error: AcpStderrError) => void) | null = null;
     private readonly pendingPermissions = new Map<string, PendingPermission>();
+    // A stop also cancels agy requests still waiting for their tool update.
+    private permissionEpoch = 0;
     /**
      * HAPI id per agent tool call lifetime. Agents may reuse their ids every
      * turn (for example, `question:0`, `shell:0`), so every tool message,
@@ -1056,6 +1058,7 @@ export class AcpSdkBackend implements AgentBackend {
             return;
         }
 
+        this.permissionEpoch++;
         this.toolCallLifetimes.cancel();
         this.transport.sendNotification('session/cancel', { sessionId });
         // The agent keeps waiting on an unanswered form until its request is
@@ -1392,6 +1395,7 @@ export class AcpSdkBackend implements AgentBackend {
     }
 
     async disconnect(options?: { waitForTransport?: boolean }): Promise<void> {
+        this.permissionEpoch++;
         if (options?.waitForTransport) {
             this.initializeRetryAbort?.abort();
             if (!this.transport) {
@@ -1925,11 +1929,25 @@ export class AcpSdkBackend implements AgentBackend {
         const hapiRequestId = agentToolCallId ? this.toolCallLifetimes.allocateRequestId(toolCallId) : toolCallId;
         const title = asString(toolCall.title) ?? undefined;
         const kind = asString(toolCall.kind) ?? undefined;
-        const rawInput = 'rawInput' in toolCall ? toolCall.rawInput : undefined;
+        // agy may put the native name on the preceding tool_call or on this
+        // request. Resolve the lifetime synchronously above, then let the
+        // launcher see that call even when both frames arrived in one read.
+        const agy = this.options.flavor === 'agy';
+        if (agy) {
+            const epoch = this.permissionEpoch;
+            await this.sessionUpdateQueue;
+            if (epoch !== this.permissionEpoch) return { outcome: { outcome: 'cancelled' } };
+        }
+        const announced = agy ? this.messageHandler?.getNativeTool(toolCallId) : undefined;
+        const nativeName = agy ? asString(toolCall.name) ?? announced?.nativeName : undefined;
+        const nativeArgs = agy ? toolCall.args ?? announced?.nativeArgs : undefined;
+        const rawInput = 'rawInput' in toolCall ? toolCall.rawInput : nativeArgs;
         const rawOutput = 'rawOutput' in toolCall ? toolCall.rawOutput : undefined;
         const options = Array.isArray(params.options)
             ? params.options
                 .filter((option) => isObject(option))
+                // Replaying an agy grant requires an explicit one-time choice.
+                .filter((option) => !agy || (asString(option.optionId) && asString(option.kind)))
                 .map((option, index) => ({
                     optionId: asString(option.optionId) ?? `option-${index + 1}`,
                     name: asString(option.name) ?? `Option ${index + 1}`,
@@ -1943,6 +1961,9 @@ export class AcpSdkBackend implements AgentBackend {
             toolCallId,
             title,
             kind,
+            ...(nativeName ? { nativeName, nativeArgs } : {}),
+            ...(agy && hapiRequestId !== toolCallId ? { additionalPermission: true } : {}),
+            ...(agy ? { nativeMeta: params._meta ?? toolCall._meta } : {}),
             rawInput,
             rawOutput,
             options

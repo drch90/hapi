@@ -35,9 +35,15 @@ function pickOptionId(request: PermissionRequest, preferredKinds: string[]): str
 
 function mapDecisionToOutcome(
     request: PermissionRequest,
-    decision: PermissionResponseMessage['decision']
+    decision: PermissionResponseMessage['decision'],
+    onceOnly = false
 ): PermissionResponse {
     if (decision === 'abort') return { outcome: 'cancelled' }
+    if (onceOnly) {
+        const kind = decision === 'denied' ? 'reject_once' : 'allow_once'
+        const optionId = request.options.find((option) => option.kind === kind)?.optionId
+        return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' }
+    }
     if (decision === 'approved_for_session') {
         const optionId = pickOptionId(request, ['allow_always', 'allow_once'])
         return optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' }
@@ -52,7 +58,11 @@ function mapDecisionToOutcome(
 
 /** Shared HAPI permission bridge for ACP agents with one-shot choices. */
 export class AcpPermissionHandler extends BasePermissionHandler<PermissionResponseMessage, void> {
-    private readonly pendingBackendRequests = new Map<string, PermissionRequest>()
+    private readonly pendingBackendRequests = new Map<string, {
+        request: PermissionRequest
+        sessionKey: string | null
+        nativeSessionOption?: string
+    }>()
     private readonly userWaitEnds = new Map<string, () => void>()
     private readonly userQuestions = new Map<string, (answer: UserAnswer) => void>()
     // Clients hide a pending request whose id was already completed.
@@ -69,6 +79,15 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
             // A long-lived agent process outlives mode switches, so automatic
             // approvals must not leave standing grants behind.
             autoApproveOnce?: boolean
+            // Opt in per tool. The launcher owns the grants for one conversation.
+            // Answer each matching call with allow_once, never a persistent ACP rule.
+            sessionApprovals?: {
+                granted: Set<string>
+                keyFor: (request: PermissionRequest) => string | null
+                // Only a documented conversation option may replace local
+                // memory. Other allow_always options can persist to settings.
+                nativeOptionId?: string
+            }
             // Questions need the user's answer in every mode.
             requiresUser?: (request: PermissionRequest) => boolean
             // Called when a request starts waiting for the user; the returned
@@ -95,13 +114,21 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
 
     private handlePermissionRequest(request: PermissionRequest): void {
         const toolName = deriveToolName({
-            title: request.title,
+            title: request.title ?? request.nativeName,
             kind: request.kind,
             rawInput: request.rawInput
         })
         const toolInput = deriveToolInput(request)
         const mode = this.getPermissionMode()
-        const autoDecision = this.options.requiresUser?.(request)
+        const requiresUser = this.options.requiresUser?.(request)
+        const policy = this.options.sessionApprovals
+        const nativeSessionOption = !requiresUser && policy?.nativeOptionId
+            ? request.options.find((option) => option.kind === 'allow_always' && option.optionId === policy.nativeOptionId)?.optionId
+            : undefined
+        // Bind the key while the call's native identity is available. A later
+        // tool update must not change what the user's answer authorizes.
+        const sessionKey = requiresUser || nativeSessionOption ? null : policy?.keyFor(request) ?? null
+        let autoDecision = requiresUser
             ? null
             : (
                 this.options.resolveAutoApproval?.(request, mode)
@@ -112,15 +139,19 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
                     this.options.autoApprovalRules
                 )
             )
+        if (autoDecision && this.options.autoApproveOnce) autoDecision = 'approved'
+        if (sessionKey && policy?.granted.has(sessionKey)) {
+            autoDecision = 'approved_for_session'
+        }
         if (autoDecision) {
-            const decision = this.options.autoApproveOnce && autoDecision === 'approved_for_session'
-                ? 'approved'
-                : autoDecision
-            void this.autoApprove(request, toolName, toolInput, decision)
-            return
+            const outcome = mapDecisionToOutcome(request, autoDecision, sessionKey !== null || this.options.autoApproveOnce)
+            if (outcome.outcome === 'selected') {
+                void this.autoApprove(request, toolName, toolInput, autoDecision, outcome)
+                return
+            }
         }
 
-        this.pendingBackendRequests.set(request.id, request)
+        this.pendingBackendRequests.set(request.id, { request, sessionKey, nativeSessionOption })
         this.usedIds.add(request.id)
         this.startUserWait(request.id)
         this.addPendingRequest(request.id, toolName, toolInput, {
@@ -134,9 +165,10 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
         request: PermissionRequest,
         toolName: string,
         toolInput: unknown,
-        decision: AutoApprovalDecision
+        decision: AutoApprovalDecision,
+        outcome: PermissionResponse
     ): Promise<void> {
-        await this.backend.respondToPermission(request.sessionId, request, mapDecisionToOutcome(request, decision))
+        await this.backend.respondToPermission(request.sessionId, request, outcome)
         const timestamp = Date.now()
         this.client.updateAgentState((currentState) => ({
             ...currentState,
@@ -186,25 +218,40 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
                 answers: response.answers
             }
         }
-        const request = this.pendingBackendRequests.get(response.id)
+        const { request, sessionKey, nativeSessionOption } = this.pendingBackendRequests.get(response.id) ?? {}
         this.pendingBackendRequests.delete(response.id)
-        const decision = response.decision ?? (response.approved ? 'approved' : 'denied')
+        const decision = !response.approved && response.decision !== 'abort'
+            ? 'denied'
+            : response.decision ?? 'approved'
+        const approved = decision === 'approved' || decision === 'approved_for_session'
+        let completion: PermissionCompletion = {
+            status: approved ? 'approved' : 'denied',
+            decision,
+            reason: response.reason
+        }
 
         if (decision === 'abort' && request) {
             this.options.onCancelIssued?.()
             await this.backend.cancelPrompt(request.sessionId)
         }
         if (request) {
-            await this.backend.respondToPermission(request.sessionId, request, mapDecisionToOutcome(request, decision))
+            const policy = this.options.sessionApprovals
+            const outcome: PermissionResponse = decision === 'approved_for_session' && nativeSessionOption
+                ? { outcome: 'selected', optionId: nativeSessionOption }
+                : mapDecisionToOutcome(request, decision, Boolean(policy))
+            await this.backend.respondToPermission(request.sessionId, request, outcome)
+            if (policy && approved && outcome.outcome === 'cancelled') {
+                completion = { status: 'canceled', decision: 'abort', reason: 'Agent did not offer a one-time approval' }
+            } else if (policy && decision === 'approved_for_session') {
+                if (sessionKey) policy.granted.add(sessionKey)
+                // Don't report a remembered permission for a one-off answer.
+                else if (!nativeSessionOption) completion.decision = 'approved'
+            }
         }
         this.endUserWait(response.id)
         pending.resolve()
 
-        return {
-            status: response.approved ? 'approved' : 'denied',
-            decision,
-            reason: response.reason
-        }
+        return completion
     }
 
     protected handleMissingPendingResponse(response: PermissionResponseMessage): void {
@@ -242,7 +289,7 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
         }
         const pending = Array.from(this.pendingBackendRequests.values())
         this.pendingBackendRequests.clear()
-        for (const request of pending) {
+        for (const { request } of pending) {
             await this.backend.respondToPermission(request.sessionId, request, { outcome: 'cancelled' })
             this.endUserWait(request.id)
         }

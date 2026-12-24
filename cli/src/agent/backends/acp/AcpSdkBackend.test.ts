@@ -380,6 +380,74 @@ describe('AcpSdkBackend', () => {
         expect(capturedRequestId).toMatch(/^tool-approve#[0-9a-f-]{36}$/);
     });
 
+    it('delivers agy tool identities before a permission in the same stdout chunk', async () => {
+        const backend = new AcpSdkBackend({ command: 'agy', flavor: 'agy', toolCallLifetimeStore: null });
+        const internal = backend as unknown as {
+            messageHandler: AcpMessageHandler;
+            handleSessionUpdate: (params: unknown) => void;
+            handlePermissionRequest: (params: unknown, requestId: string) => Promise<unknown>;
+        };
+        const calls = new Map<string, string>();
+        internal.messageHandler = new AcpMessageHandler((message) => {
+            if (message.type === 'tool_call' && message.nativeName) calls.set(message.id, message.nativeName);
+        });
+        const requests: PermissionRequest[] = [];
+        backend.onPermissionRequest((request) => {
+            requests.push(request);
+            void backend.respondToPermission(request.sessionId, request, { outcome: 'cancelled' });
+        });
+        const name = 'mcp_hapi_inspect_peer';
+        const args = { sessionIdPrefix: 'abc' };
+        internal.handleSessionUpdate({
+            sessionId: 's',
+            update: { sessionUpdate: 'tool_call', toolCallId: 'one', name, args, status: 'pending' }
+        });
+        await internal.handlePermissionRequest({ sessionId: 's', toolCall: { toolCallId: 'one' } }, 'p1');
+        await internal.handlePermissionRequest({ sessionId: 's', toolCall: { toolCallId: 'two', name, args } }, 'p2');
+        const wrapper = { ServerName: 'hapi', ToolName: 'inspect_peer', Arguments: args };
+        internal.handleSessionUpdate({
+            sessionId: 's',
+            update: { sessionUpdate: 'tool_call', toolCallId: 'three', name: 'call_mcp_tool', args: wrapper, status: 'pending' }
+        });
+        await internal.handlePermissionRequest({
+            sessionId: 's', toolCall: { toolCallId: 'three', rawInput: {} },
+            options: [{ optionId: 'missing-kind' }, { kind: 'allow_once' }]
+        }, 'p3');
+        const review = { antigravity: { autoReview: { trigger: { type: 'secure_mode' } } } };
+        await internal.handlePermissionRequest({ sessionId: 's', toolCall: { toolCallId: 'three' }, _meta: review }, 'p4');
+        expect(requests).toMatchObject([
+            { nativeName: name, rawInput: args },
+            { nativeName: name, rawInput: args },
+            { nativeName: 'call_mcp_tool', nativeArgs: wrapper, rawInput: {}, options: [] },
+            { additionalPermission: true, nativeMeta: review }
+        ]);
+        expect(requests[2]!.additionalPermission).toBeUndefined();
+        expect(calls.get(requests[0]!.toolCallId)).toBe(name);
+    });
+
+    it('cancels an agy permission still queued behind tool updates when the user stops', async () => {
+        const backend = new AcpSdkBackend({ command: 'agy', flavor: 'agy', toolCallLifetimeStore: null });
+        const internal = backend as unknown as {
+            transport: { sendNotification: () => void };
+            sessionUpdateQueue: Promise<void>;
+            handlePermissionRequest: (params: unknown, requestId: string) => Promise<unknown>;
+        };
+        internal.transport = { sendNotification: vi.fn() };
+        const updates = Promise.withResolvers<void>();
+        internal.sessionUpdateQueue = updates.promise;
+        const handle = vi.fn((request: PermissionRequest) => {
+            void backend.respondToPermission('s', request, { outcome: 'selected', optionId: 'allow' });
+        });
+        backend.onPermissionRequest(handle);
+        const result = internal.handlePermissionRequest({
+            sessionId: 's', toolCall: { toolCallId: 'aborted', name: 'mcp_hapi_inspect_peer' }
+        }, 'p');
+        await backend.cancelPrompt('s');
+        updates.resolve();
+        await expect(result).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+        expect(handle).not.toHaveBeenCalled();
+    });
+
     it('uses session/set_model by default (gemini flavor)', async () => {
         const backend = new AcpSdkBackend({ command: 'gemini' });
         const calls: Array<{ method: string; params: unknown }> = [];

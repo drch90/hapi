@@ -450,9 +450,17 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   disable) via the ACP MCP bridge (with `hapi` requested eagerly so schemas are
   available on the first turn), appends HAPI session guidance via Antigravity's
   system prompt channel, and forwards inline images when supported (falling back
-  to `@path` references). Safe self-session tools auto-approve; peer tools remain
-  gated by the session's permission mode. Slash commands and skills are negotiated
-  live over ACP `available_commands_update` (including `/compact`, `/usage`,
+  to `@path` references). HAPI automatically approves its three self-session
+  tools. **Allow for session** remembers approvals within the same conversation
+  for MCP tools (per server and tool, even with different arguments or target
+  sessions) as well as repeated built-in operations (exact command, file path,
+  search query, or permission target). HAPI sends one-time approvals to
+  Antigravity (or Antigravity's conversation-scoped option when offered) and
+  keeps remembered grants in memory until the HAPI CLI session ends or a new
+  conversation starts.
+
+  ACP negotiates slash commands and skills through `available_commands_update`
+  (including `/compact`, `/usage`,
   `/plan`, `/goal`, `/swarm`, and project skills). Context window updates arrive
   from ACP `usage_update` notifications without adding billable token totals,
   while per-turn usage feeds response summaries and the Usage dashboard (which

@@ -143,13 +143,9 @@ export function PermissionFooter(props: {
     }
 
     const toolName = props.tool.name
-    const isEditTool = toolName === 'Edit'
-        || toolName === 'MultiEdit'
-        || toolName === 'Write'
-        || toolName === 'NotebookEdit'
-    const hideAllowForSession = toolName === 'Edit'
-        || toolName === 'MultiEdit'
-        || toolName === 'Write'
+    const isFileEdit = toolName === 'Edit' || toolName === 'MultiEdit' || toolName === 'Write'
+    const isEditTool = isFileEdit || toolName === 'NotebookEdit'
+    const hideAllowForSession = (isFileEdit && props.metadata?.flavor !== 'agy')
         || toolName === 'NotebookEdit'
         || toolName === 'exit_plan_mode'
         || toolName === 'ExitPlanMode'

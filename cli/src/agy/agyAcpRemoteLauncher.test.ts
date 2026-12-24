@@ -2345,6 +2345,93 @@ describe('AgyAcpRemoteLauncher permissions', () => {
     });
 
     it.each([
+        ['run_command', 'execute',
+            { CommandLine: 'git status', Cwd: '/a', toolSummary: 'check' },
+            { Cwd: '/a', CommandLine: 'git status', WaitMsBeforeAsync: 1000 },
+            { CommandLine: 'git status', Cwd: '/b' }],
+        ['read_file', 'read', { Path: '/a' }, { Path: '/a', StartLine: 8 }, { Path: '/b' }],
+        ['edit_file', 'edit',
+            { Path: '/a', Target: 'a', Replacement: 'b' },
+            { Path: '/a', Edits: [{ Target: 'b', Replacement: 'c' }] },
+            { Path: '/b', Target: 'a', Replacement: 'b' }],
+        ['write_file', 'edit', { Path: '/a', Content: 'a' }, { Path: '/a', Content: 'b' }, { Path: '/b', Content: 'a' }],
+        ['search_web', 'search', { query: 'foo' }, { query: 'foo' }, { query: 'bar' }],
+        ['ask_permission', 'other',
+            { action: 'read_file', target: '/a' },
+            { action: 'read_file', target: '/a' },
+            { action: 'write_file', target: '/a' }],
+        ['call_mcp_tool', 'execute',
+            { ServerName: 'calendar', ToolName: 'get_events', Arguments: { day: 1 } },
+            { ServerName: 'calendar', ToolName: 'get_events', Arguments: { day: 2 } },
+            { ServerName: 'other', ToolName: 'get_events', Arguments: { day: 1 } }]
+    ] as const)('remembers the approved %s operation within and across turns', async (nativeName, kind, initial, repeated, other) => {
+        const { session, queue, client } = makeSession();
+        const backend = new FakeAgyBackend();
+        const pending: string[][] = [];
+        const ask = (id: string, rawInput: unknown) => {
+            backend.permissionHandler!({ ...commandRequest(id), title: 'same title', nativeName, kind, rawInput });
+            pending.push(Object.keys(agentState(client).requests ?? {}));
+        };
+        backend.promptScripts.push(async () => {
+            ask('first', initial);
+            await client.rpcHandlerManager.handlers.get(RPC_METHODS.Permission)!({
+                id: 'first', approved: true, decision: 'approved_for_session'
+            });
+            ask('repeat', repeated);
+            ask('other', other);
+        }, async () => {
+            ask('later', initial);
+        });
+        queue.push('first', REVIEW, 'a');
+        queue.push('later', { permissionMode: 'auto' }, 'b');
+        queue.close();
+        await launch(session, [backend]).run;
+
+        expect(pending).toEqual([['first'], [], ['other'], []]);
+        expect(backend.permissionResponses).toEqual([
+            { outcome: 'selected', optionId: 'allow' },
+            { outcome: 'selected', optionId: 'allow' },
+            { outcome: 'cancelled' },
+            { outcome: 'selected', optionId: 'allow' }
+        ]);
+        expect(agentState(client)).toMatchObject({
+            completedRequests: {
+                first: { status: 'approved', decision: 'approved_for_session' },
+                repeat: { status: 'approved', decision: 'approved_for_session' },
+                other: { status: 'canceled' },
+                later: { status: 'approved', decision: 'approved_for_session' }
+            }
+        });
+    });
+
+    it('keeps additional, forced, and unidentified permissions out of saved command approvals', async () => {
+        const { session, queue, client } = makeSession();
+        const backend = new FakeAgyBackend();
+        let pending: string[] = [];
+        backend.promptScripts.push(async () => {
+            const ask = backend.permissionHandler!;
+            const permission = client.rpcHandlerManager.handlers.get(RPC_METHODS.Permission)!;
+            ask(commandRequest('grant'));
+            await permission({ id: 'grant', approved: true, decision: 'approved_for_session' });
+            ask(commandRequest('repeat'));
+            ask({ ...commandRequest('additional'), additionalPermission: true });
+            ask({ ...commandRequest('forced'), nativeMeta: { antigravity: { autoReview: { trigger: { type: 'force_ask_hook' } } } } });
+            ask({ ...commandRequest('changed'), rawInput: { CommandLine: 'grep -n think notes.md && echo more' } });
+            ask({ ...commandRequest('title-only'), rawInput: undefined });
+            pending = Object.keys(agentState(client).requests ?? {});
+            await permission({ id: 'title-only', approved: true, decision: 'approved_for_session' });
+        });
+        queue.push('test', { permissionMode: 'auto' }, 'a');
+        queue.close();
+        await launch(session, [backend]).run;
+
+        expect(pending).toEqual(['additional', 'forced', 'changed', 'title-only']);
+        expect(agentState(client)).toMatchObject({
+            completedRequests: { 'title-only': { status: 'approved', decision: 'approved' } }
+        });
+    });
+
+    it.each([
         ['request-review' as const, []],
         ['always-proceed' as const, [{ outcome: 'selected', optionId: 'allow' }]]
     ])('in %s, a command mentioning a HAPI tool hint gets %j', async (permissionMode, expected) => {
@@ -3251,7 +3338,21 @@ describe('AgyAcpRemoteLauncher questions (agy ask_question)', () => {
 });
 
 describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-approval, and inline images', () => {
+    const mkMcpReq = (id: string, serverName: string, toolName: string): PermissionRequest => ({
+        id,
+        sessionId: 'agy-conv-new',
+        toolCallId: `call_${id}`,
+        title: `MCP ${serverName}:${toolName}`,
+        kind: 'other',
+        rawInput: { ServerName: serverName, ToolName: toolName, Arguments: {} },
+        options: [
+            { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny', name: 'Deny', kind: 'reject_once' }
+        ]
+    });
+
     beforeEach(() => {
+        vi.mocked(probeAgySignIn).mockReset().mockResolvedValue('inconclusive');
         mcpBridgeHarness.calls.length = 0;
         mcpBridgeHarness.stop.mockClear();
     });
@@ -3373,20 +3474,129 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         queue.close();
     });
 
-    it('auto-approves only verified safe HAPI MCP tools in request-review while gating sensitive peer/mutation/shell tools', async () => {
-        const mkMcpReq = (id: string, serverName: string, toolName: string): PermissionRequest => ({
-            id,
-            sessionId: 'agy-conv-new',
-            toolCallId: `call_${id}`,
-            title: `MCP ${serverName}:${toolName}`,
-            kind: 'other',
-            rawInput: { ServerName: serverName, ToolName: toolName, Arguments: {} },
-            options: [
-                { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
-                { optionId: 'deny', name: 'Deny', kind: 'reject_once' }
-            ]
-        });
+    it.each(['change_title', 'skill_lookup', 'session_job'])('recognizes the native mcp_hapi_%s name', (tool) => {
+        const request = { ...mkMcpReq('self', 'hapi', tool), title: `Run mcp_hapi_${tool}`, rawInput: {} };
+        expect(resolveAgyHapiMcpAutoApproval(request, 'auto', `mcp_hapi_${tool}`)).toBe('approved');
+        expect(resolveAgyHapiMcpAutoApproval(request, 'request-review', `mcp__hapi__${tool}`)).toBe('approved');
+        expect(resolveAgyHapiMcpAutoApproval(request, 'auto', 'run_command')).toBeNull();
 
+        const wrapped = { ...mkMcpReq('wrapped', 'hapi', tool), kind: 'execute', title: `MCP Tool ${tool}` };
+        expect(resolveAgyHapiMcpAutoApproval(wrapped, 'auto', 'call_mcp_tool')).toBe('approved');
+        expect(resolveAgyHapiMcpAutoApproval(wrapped, 'auto')).toBeNull();
+        expect(resolveAgyHapiMcpAutoApproval(wrapped, 'auto', 'run_command')).toBeNull();
+    });
+
+    it.each(['list_peers', 'inspect_peer', 'ping_peer', 'spawn_peer'])(
+        'remembers an explicit session approval for mcp_hapi_%s across turns and call formats',
+        async (tool) => {
+            const { session, queue, client } = makeSession();
+            const backend = new FakeAgyBackend();
+            const pending: string[][] = [];
+            backend.promptScripts.push(async (onUpdate) => {
+                const name = `mcp_hapi_${tool}`;
+                const request = mkMcpReq('first', 'hapi', tool);
+                const input = { sessionIdPrefix: 'a' };
+                onUpdate({ type: 'tool_call', id: request.toolCallId, name, nativeName: name, nativeArgs: input, status: 'pending', input });
+                backend.permissionHandler!({ ...request, title: `Run ${name}`, rawInput: input });
+                pending.push(Object.keys(agentState(client).requests ?? {}));
+                await client.rpcHandlerManager.handlers.get(RPC_METHODS.Permission)!({
+                    id: request.id, approved: true, decision: 'approved_for_session'
+                });
+                onUpdate({ type: 'tool_result', id: request.toolCallId, status: 'completed', output: {} });
+            }, async () => {
+                const next = mkMcpReq('next', 'hapi', tool);
+                next.rawInput = { ServerName: 'hapi', ToolName: tool, Arguments: { sessionIdPrefix: 'b' } };
+                next.options.unshift({ optionId: 'always', name: 'Always allow', kind: 'allow_always' });
+                backend.permissionHandler!(next);
+                backend.permissionHandler!(mkMcpReq('other-tool', 'hapi', tool === 'ping_peer' ? 'inspect_peer' : 'ping_peer'));
+                backend.permissionHandler!(mkMcpReq('other-server', 'other', tool));
+                pending.push(Object.keys(agentState(client).requests ?? {}));
+            });
+            queue.push('first', { permissionMode: 'auto' }, 'a');
+            queue.push('again', REVIEW, 'b');
+            queue.close();
+            await launch(session, [backend]).run;
+
+            expect(pending).toEqual([['first'], ['other-tool', 'other-server']]);
+            expect(backend.permissionResponses).toEqual([
+                { outcome: 'selected', optionId: 'allow' },
+                { outcome: 'selected', optionId: 'allow' },
+                { outcome: 'cancelled' },
+                { outcome: 'cancelled' }
+            ]);
+        }
+    );
+
+    it('reuses a grant only for the verified tool in the current conversation with an allow-once option', async () => {
+        const { session, queue, client } = makeSession();
+        const backend = new FakeAgyBackend();
+        const direct = (id: string): PermissionRequest => ({
+            ...mkMcpReq(id, 'hapi', 'inspect_peer'),
+            nativeName: 'mcp_hapi_inspect_peer',
+            title: 'Run mcp_hapi_inspect_peer',
+            rawInput: { sessionIdPrefix: id }
+        });
+        const always = { optionId: 'save', name: 'Save rule', kind: 'allow_always' };
+        let pending: string[] = [];
+        backend.promptScripts.push(async () => {
+            const ask = backend.permissionHandler!;
+            const first = mkMcpReq('first', 'hapi', 'inspect_peer');
+            first.options.unshift(always);
+            ask(first);
+            await client.rpcHandlerManager.handlers.get(RPC_METHODS.Permission)!({
+                id: first.id, approved: true, decision: 'approved_for_session'
+            });
+            ask(direct('second'));
+            ask({ ...direct('third'), nativeName: 'mcp__hapi__inspect_peer' });
+            ask({
+                ...mkMcpReq('wrapped', 'hapi', 'inspect_peer'), kind: 'execute', nativeName: 'call_mcp_tool', rawInput: {},
+                nativeArgs: { ServerName: 'hapi', ToolName: 'inspect_peer', Arguments: { sessionIdPrefix: 'd' } }
+            });
+            ask({ ...mkMcpReq('foreign', 'other', 'inspect_peer'), kind: 'execute', nativeName: 'call_mcp_tool' });
+            ask({ ...mkMcpReq('missing-name', 'hapi', 'inspect_peer'), kind: 'execute' });
+            ask({ ...direct('other-session'), sessionId: 'other' });
+            ask({ ...direct('command'), kind: 'execute', rawInput: { CommandLine: 'mcp_hapi_inspect_peer' } });
+            ask({ ...direct('title-only'), nativeName: undefined });
+            ask({ ...direct('question'), rawInput: { questions: ['Which one?'] } });
+            ask({ ...direct('conflict'), rawInput: { ServerName: 'other', ToolName: 'inspect_peer' } });
+            ask({ ...direct('no-once'), options: [always] });
+            pending = Object.keys(agentState(client).requests ?? {});
+        });
+        queue.push('inspect', { permissionMode: 'auto' }, 'a');
+        queue.close();
+        await launch(session, [backend]).run;
+
+        expect(pending).toEqual(['foreign', 'missing-name', 'other-session', 'command', 'title-only', 'question', 'conflict', 'no-once']);
+        expect(backend.permissionResponses.slice(0, 4)).toEqual(Array(4).fill({ outcome: 'selected', optionId: 'allow' }));
+    });
+
+    it.each([true, false])('only retains explicit grants when the same conversation resumes (resumed=%s)', async (resumed) => {
+        const { session, queue, client } = makeSession();
+        const first = new FakeAgyBackend();
+        const second = new FakeAgyBackend();
+        if (!resumed) second.resumeError = new Error('conversation not found');
+        first.promptScripts.push(async () => {
+            first.permissionHandler!(mkMcpReq('grant', 'hapi', 'inspect_peer'));
+            await client.rpcHandlerManager.handlers.get(RPC_METHODS.Permission)!({
+                id: 'grant', approved: true, decision: 'approved_for_session'
+            });
+            first.alive = false;
+        });
+        second.promptScripts.push(async () => {
+            second.permissionHandler!(mkMcpReq('again', 'hapi', 'inspect_peer'));
+        });
+        queue.push('first', REVIEW, 'a');
+        queue.push('after restart', { permissionMode: 'auto' }, 'b');
+        queue.close();
+        await launch(session, [first, second]).run;
+
+        expect(second.resumeCalls).toEqual(['agy-conv-new']);
+        expect(second.permissionResponses).toEqual([resumed
+            ? { outcome: 'selected', optionId: 'allow' }
+            : { outcome: 'cancelled' }]);
+    });
+
+    it('auto-approves only verified safe HAPI MCP tools in request-review while gating sensitive peer/mutation/shell tools', async () => {
         expect(resolveAgyHapiMcpAutoApproval(mkMcpReq('1', 'hapi', 'change_title'), 'request-review')).toBe('approved');
         expect(resolveAgyHapiMcpAutoApproval(mkMcpReq('2', 'hapi', 'skill_lookup'), 'request-review')).toBe('approved');
         expect(resolveAgyHapiMcpAutoApproval(mkMcpReq('3', 'hapi', 'list_peers'), 'request-review')).toBeNull();

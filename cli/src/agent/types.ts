@@ -107,6 +107,12 @@ export type PermissionRequest = {
     toolCallId: string;
     title?: string;
     kind?: string;
+    // The agent's tool identity on the request or its matching call.
+    nativeName?: string;
+    nativeArgs?: unknown;
+    // An additional approval on a single call can cover a different resource.
+    additionalPermission?: boolean;
+    nativeMeta?: unknown;
     rawInput?: unknown;
     rawOutput?: unknown;
     options: PermissionOption[];

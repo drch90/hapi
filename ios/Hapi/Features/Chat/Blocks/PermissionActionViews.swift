@@ -105,7 +105,8 @@ struct PermissionActionOptions: Equatable {
     init(flavor: String?, toolName: String) {
         let codex = isCodexPermissionUX(flavor: flavor, toolName: toolName)
         denyAction = codex ? .abort : .deny
-        canAllowForSession = codex || !PermissionGates.hideAllowForSession.contains(toolName)
+        let agyFileEdit = flavor == "agy" && ["Edit", "MultiEdit", "Write"].contains(toolName)
+        canAllowForSession = codex || agyFileEdit || !PermissionGates.hideAllowForSession.contains(toolName)
         canAllowAllEdits = flavor == "claude" && PermissionGates.editTools.contains(toolName)
     }
 }

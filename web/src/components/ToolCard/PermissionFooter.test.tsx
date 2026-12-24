@@ -92,6 +92,20 @@ describe('PermissionFooter', () => {
             renderFooter({ flavor, name: 'Edit', input: { file_path: 'a.ts' } })
             expect(buttonLabels()).not.toContain('tool.allowAll')
         })
+
+        it.each(['Edit', 'MultiEdit', 'Write'])('sends a session approval for an agy %s', (name) => {
+            const { approvePermission } = renderFooter({ flavor: 'agy', name, input: { file_path: 'a.ts' } })
+            expect(buttonLabels()).toEqual(PLAIN_LABELS)
+            fireEvent.click(screen.getByRole('button', { name: 'tool.allowForSession' }))
+            expect(approvePermission).toHaveBeenCalledWith('session-1', 'permission-1', { decision: 'approved_for_session' })
+        })
+
+        it.each([['agy', 'ExitPlanMode'], ['agy', 'NotebookEdit'], ['pi', 'Write']])(
+            'keeps the session option hidden for %s %s', (flavor, name) => {
+                renderFooter({ flavor, name })
+                expect(buttonLabels()).toEqual(['tool.allow', 'tool.deny'])
+            }
+        )
     })
 
     describe('buttons by tool name prefix', () => {

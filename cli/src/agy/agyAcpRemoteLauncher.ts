@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import type { RawJSONLines } from '@/claude/types';
 import { statSync, watch, type BigIntStats, type FSWatcher } from 'node:fs';
 import { RPC_METHODS, splitAgyModelSelection } from '@hapi/protocol';
-import type { PermissionMode as ProtocolPermissionMode } from '@hapi/protocol/types';
 import { getBuiltinSlashCommands, mergeSlashCommands } from '@hapi/protocol/slashCommands';
 import { logger } from '@/ui/logger';
 import { hashObject } from '@/utils/deterministicJson';
@@ -17,7 +16,6 @@ import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport'
 import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
 import { buildHapiMcpBridge, type HapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
 import { AcpPermissionHandler } from '@/modules/common/permission/AcpPermissionHandler';
-import type { AutoApprovalDecision } from '@/modules/common/permission/BasePermissionHandler';
 import {
     listSlashCommands,
     type ListSlashCommandsResponse,
@@ -32,6 +30,7 @@ import type { SessionEffort, SessionModel } from '@/api/types';
 import type { AgySession } from './session';
 import { parseToolCallLifetimeId } from '@/agent/backends/acp/toolCallLifetimes';
 import { AGY_BACKGROUND_COMMAND_RESULT, mapAgyToolCall, mapAgyToolResult } from './agyToolCards';
+import { agySessionApprovalKey, needsFreshAgyApproval, resolveAgyHapiMcpAutoApproval } from './agyPermissions';
 import { formatAgySwarmBoard, parseAgySwarmBoardCommand } from './agySwarmBoard';
 import {
     AGY_WAKEUP_CONTINUE_PROMPT,
@@ -66,7 +65,7 @@ import {
     questionCardInputFromToolCall
 } from './agyQuestion';
 
-export { addAgyUsage };
+export { addAgyUsage, resolveAgyHapiMcpAutoApproval };
 
 type UsageMessage = Extract<AgentMessage, { type: 'usage' }>;
 
@@ -185,16 +184,11 @@ function normalizeEcho(text: string): string {
 /** agy's question tool; its permission request must reach the user. */
 export function isAgyQuestionRequest(request: PermissionRequest): boolean {
     const input = request.rawInput as { questions?: unknown } | undefined;
-    return Array.isArray(input?.questions)
+    return request.nativeName === 'ask_question'
+        || Array.isArray(input?.questions)
         || (typeof input?.questions === 'string' && questionCardInputFromToolCall(input) !== null)
         || /\bask_question\b/.test(request.title ?? '');
 }
-
-const AGY_SAFE_HAPI_MCP_TOOL_NAMES = new Set<string>(AGY_SAFE_HAPI_MCP_TOOLS);
-
-const AGY_SAFE_DIRECT_HAPI_MCP_NAMES = new Set(
-    [...AGY_SAFE_HAPI_MCP_TOOL_NAMES].map((tool) => `mcp__hapi__${tool}`)
-);
 
 function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
     return Object.entries(config).map(([name, entry]) => ({
@@ -203,48 +197,6 @@ function toAcpMcpServers(config: Record<string, { command: string; args: string[
         args: entry.args,
         env: []
     }));
-}
-
-/**
- * Auto-approves only verified safe HAPI MCP tools on the `hapi` server while
- * never matching free-text `run_command` titles or mutating/peer tools
- * (`ping_peer`, `inspect_peer`, `spawn_peer`, `link_pr`, `display_*`).
- */
-export function resolveAgyHapiMcpAutoApproval(
-    request: PermissionRequest,
-    _mode: ProtocolPermissionMode | undefined,
-    nativeName?: string
-): AutoApprovalDecision | null {
-    if (request.kind === 'execute') return null;
-    const rawInput = request.rawInput && typeof request.rawInput === 'object' && !Array.isArray(request.rawInput)
-        ? (request.rawInput as Record<string, unknown>)
-        : null;
-    if (rawInput && typeof rawInput.CommandLine === 'string') return null;
-
-    const normalizedNative = typeof nativeName === 'string' ? nativeName.trim().toLowerCase() : undefined;
-    if (normalizedNative && normalizedNative !== 'call_mcp_tool' && !AGY_SAFE_DIRECT_HAPI_MCP_NAMES.has(normalizedNative)) {
-        return null;
-    }
-
-    if (rawInput && typeof rawInput.ServerName === 'string' && typeof rawInput.ToolName === 'string') {
-        const server = rawInput.ServerName.trim().toLowerCase();
-        const tool = rawInput.ToolName.trim().toLowerCase();
-        if (server === 'hapi' && AGY_SAFE_HAPI_MCP_TOOL_NAMES.has(tool)) {
-            return 'approved';
-        }
-        return null;
-    }
-
-    if (normalizedNative && AGY_SAFE_DIRECT_HAPI_MCP_NAMES.has(normalizedNative)) {
-        return 'approved';
-    }
-    if (!normalizedNative && typeof request.title === 'string') {
-        const title = request.title.trim().toLowerCase();
-        if (AGY_SAFE_DIRECT_HAPI_MCP_NAMES.has(title)) {
-            return 'approved';
-        }
-    }
-    return null;
 }
 
 /** agy's ask_question tool call (titled "Run ask_question"), as the question card. */
@@ -362,6 +314,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private happyServer: HapiMcpBridge['server'] | null = null;
     private acpMcpServers: McpServerStdio[] = [];
     private hapiMcpTools: readonly HapiMcpToolName[] = AGY_SAFE_HAPI_MCP_TOOLS;
+    private sessionApprovals = new Set<string>();
     private titleSync: AcpSessionTitleController | null = null;
     private turnSettled: Promise<void> | null = null;
     // Option labels each question card showed, by agy tool call id.
@@ -1165,6 +1118,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (this.shouldExit || signal.aborted) {
                 throw new Error('ACP start aborted');
             }
+            const resumedSameConversation = acpSessionId !== null && acpSessionId === this.acpSessionId;
             if (!acpSessionId) {
                 // Discard any usage_update emitted by a failed resume attempt.
                 startupContextUsage = null;
@@ -1183,6 +1137,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 this.settledFromTranscript.length = 0;
                 this.stoppedWakeupCallIds.clear();
             }
+            // Reuse explicit grants on a backend restart only if resume succeeded.
+            if (!resumedSameConversation) this.sessionApprovals = new Set();
             if (this.acpSessionId !== acpSessionId) {
                 this.lastTranscriptStepIndex = -1;
                 this.pausedWakeupStepIndex = null;
@@ -1220,12 +1176,18 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 backend,
                 () => this.turnPermissionMode ?? (session.getPermissionMode() as PermissionMode | undefined),
                 {
-                    // agy titles run_command requests with the command line, so
-                    // generic tool-name hints could match command text; only verified
-                    // safe HAPI MCP tools auto-approve outside always-proceed.
+                    // Command text can contain arbitrary tool names. Only use
+                    // verified identities when matching session approvals.
                     autoApprovalRules: { alwaysToolNameHints: [], alwaysToolIdHints: [], exactToolNames: [] },
                     autoApproveOnce: true,
-                    requiresUser: isAgyQuestionRequest,
+                    requiresUser: (request) => isAgyQuestionRequest(request) || needsFreshAgyApproval(request),
+                    sessionApprovals: {
+                        granted: this.sessionApprovals,
+                        nativeOptionId: 'allow_conversation',
+                        keyFor: (request) => request.sessionId === acpSessionId
+                            ? agySessionApprovalKey(request, this.hapiMcpTools, session.path, this.nativeToolNames.get(request.toolCallId))
+                            : null
+                    },
                     resolveAutoApproval: (request, mode) =>
                         resolveAgyHapiMcpAutoApproval(request, mode, this.nativeToolNames.get(request.toolCallId)),
                     onUserWait: () => {
@@ -2563,6 +2525,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
      * paths call it and only the first one owns the server.
      */
     private stopMcpBridge(): void {
+        this.sessionApprovals.clear();
         const server = this.happyServer;
         if (!server) return;
         this.happyServer = null;

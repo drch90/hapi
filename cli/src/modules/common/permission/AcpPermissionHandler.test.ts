@@ -125,6 +125,63 @@ describe('AcpPermissionHandler auto-approval rules', () => {
         ))
     })
 
+    it.each([
+        { approved: true, decision: undefined, optionId: 'once' },
+        { approved: true, decision: 'approved', optionId: 'once' },
+        { approved: false, decision: 'denied', optionId: 'deny' },
+        { approved: false, decision: 'abort', optionId: null },
+        { approved: false, decision: 'approved_for_session', optionId: 'deny' }
+    ])('does not remember a response with approved=$approved and decision=$decision', async ({ approved, decision, optionId }) => {
+        const granted = new Set<string>()
+        const { backend, client, handler, request } = setupWithHandler('auto', {
+            sessionApprovals: { granted, keyFor: () => 'inspect_peer' }
+        })
+        const peer = { ...offersAlways, title: 'Run mcp_hapi_inspect_peer', kind: 'other', rawInput: {} }
+        request(peer)
+        const reply = client.rpcHandlerManager.registerHandler.mock.calls[0]![1]
+        await reply({ id: peer.id, approved, decision })
+
+        expect(backend.respondToPermission).toHaveBeenCalledWith('acp-1', peer,
+            optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' })
+        expect(granted.size).toBe(0)
+        request({ ...peer, id: 'next' })
+        expect(handler.hasPendingRequests()).toBe(true)
+    })
+
+    it('never converts a missing one-time option or a failed reply into a session grant', async () => {
+        const granted = new Set<string>()
+        const { backend, client, request } = setup('auto', {
+            sessionApprovals: { granted, keyFor: () => 'inspect_peer' }
+        })
+        const reply = client.rpcHandlerManager.registerHandler.mock.calls[0]![1]
+        const peer = { ...offersAlways, title: 'Run mcp_hapi_inspect_peer', kind: 'other', rawInput: {} }
+        request({ ...peer, options: peer.options.filter((option) => option.kind !== 'allow_once') })
+        await reply({ id: peer.id, approved: true, decision: 'approved_for_session' })
+        expect(backend.respondToPermission).toHaveBeenCalledWith('acp-1', expect.anything(), { outcome: 'cancelled' })
+        expect(granted.size).toBe(0)
+
+        backend.respondToPermission.mockRejectedValueOnce(new Error('disconnected'))
+        request({ ...peer, id: 'failed' })
+        await expect(reply({ id: 'failed', approved: true, decision: 'approved_for_session' })).rejects.toThrow('disconnected')
+        expect(granted.size).toBe(0)
+    })
+
+    it('honors an explicit native conversation choice without selecting permanent settings or caching it locally', async () => {
+        const granted = new Set<string>()
+        const { backend, client, request } = setup('auto', {
+            sessionApprovals: { granted, keyFor: () => 'computer', nativeOptionId: 'allow_conversation' }
+        })
+        const prompt = {
+            ...offersAlways, title: 'Computer control',
+            options: [...offersAlways.options, { optionId: 'allow_conversation', name: 'For this conversation', kind: 'allow_always' }]
+        }
+        request(prompt)
+        const reply = client.rpcHandlerManager.registerHandler.mock.calls[0]![1]
+        await reply({ id: prompt.id, approved: true, decision: 'approved_for_session' })
+        expect(backend.respondToPermission).toHaveBeenCalledWith('acp-1', prompt, { outcome: 'selected', optionId: 'allow_conversation' })
+        expect(granted.size).toBe(0)
+    })
+
     it('reports how long a request waited for the user, and only those', async () => {
         const waits: string[] = []
         const { request, handler } = setupWithHandler('request-review', {

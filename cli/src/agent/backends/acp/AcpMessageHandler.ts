@@ -977,6 +977,11 @@ export class AcpMessageHandler {
         return source;
     }
 
+    /** A permission request can omit fields already sent on the tool call. */
+    getNativeTool(toolCallId: string): { nativeName: string; nativeArgs: unknown } | undefined {
+        return this.nativeTools.get(toolCallId);
+    }
+
     private nativeToolFields(toolCallId: string, update: Record<string, unknown>): { nativeName?: string; nativeArgs?: unknown } {
         const nativeName = asString(update.name);
         if (nativeName) {

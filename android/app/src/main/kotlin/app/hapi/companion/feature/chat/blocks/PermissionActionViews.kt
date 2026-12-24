@@ -91,10 +91,15 @@ private fun isCodexUx(flavor: String?, toolName: String): Boolean =
         toolName.startsWith("OpenCode") || toolName.startsWith("Copilot") ||
         toolName.startsWith("Cursor")
 
-private val EDIT_TOOLS = setOf("Edit", "MultiEdit", "Write", "NotebookEdit")
+private val FILE_EDIT_TOOLS = setOf("Edit", "MultiEdit", "Write")
+private val EDIT_TOOLS = FILE_EDIT_TOOLS + "NotebookEdit"
 
 private val HIDE_ALLOW_FOR_SESSION = EDIT_TOOLS +
     setOf("exit_plan_mode", "ExitPlanMode", "CursorCreatePlan")
+
+internal fun canAllowToolForSession(flavor: String?, toolName: String): Boolean =
+    isCodexUx(flavor, toolName) || toolName !in HIDE_ALLOW_FOR_SESSION ||
+        (flavor == "agy" && toolName in FILE_EDIT_TOOLS)
 
 @Composable
 private fun PermissionActionsRow(
@@ -111,7 +116,7 @@ private fun PermissionActionsRow(
     }
     val resolving = override == PermissionRowOverride.Resolving
     val codex = isCodexUx(flavor, tool.name)
-    val canAllowForSession = !codex && tool.name !in HIDE_ALLOW_FOR_SESSION
+    val canAllowForSession = canAllowToolForSession(flavor, tool.name)
     val canAllowAllEdits = flavor == "claude" && tool.name in EDIT_TOOLS
     var overflowOpen by remember { mutableStateOf(false) }
 
@@ -141,7 +146,7 @@ private fun PermissionActionsRow(
         ) {
             Text(stringResource(if (codex) R.string.chat_perm_abort else R.string.chat_perm_deny))
         }
-        if (codex || canAllowForSession || canAllowAllEdits) {
+        if (canAllowForSession || canAllowAllEdits) {
             Box {
                 IconButton(onClick = { overflowOpen = true }, enabled = !resolving) {
                     Icon(
@@ -151,7 +156,7 @@ private fun PermissionActionsRow(
                     )
                 }
                 DropdownMenu(expanded = overflowOpen, onDismissRequest = { overflowOpen = false }) {
-                    if (codex || canAllowForSession) {
+                    if (canAllowForSession) {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.chat_perm_allow_for_session)) },
                             onClick = {
