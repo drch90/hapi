@@ -5,6 +5,7 @@ import type {
     AgentTextBlock,
     ChatBlock,
     GeneratedImageBlock,
+    DisplayLinksBlock,
     CliOutputBlock,
     CodexReviewBlock,
     ToolCallBlock,
@@ -67,6 +68,7 @@ function areRoundSummariesEqual(left?: RoundSummary, right?: RoundSummary): bool
         && left.durationMs === right.durationMs
         && left.generationMs === right.generationMs
         && left.generationOutputTokens === right.generationOutputTokens
+        && JSON.stringify(left.segment) === JSON.stringify(right.segment)
         && areUsageDataEqual(left.usage, right.usage)
         && leftModels.length === rightModels.length
         && leftModels.every(model => right.modelUsage[model] !== undefined
@@ -117,6 +119,7 @@ function arePermissionsEqual(left?: ToolPermission, right?: ToolPermission): boo
     if (left === right) return true
     if (!left || !right) return false
     return left.id === right.id
+        && left.instanceId === right.instanceId
         && left.status === right.status
         && left.reason === right.reason
         && left.mode === right.mode
@@ -201,6 +204,20 @@ function areGeneratedImageBlocksEqual(left: GeneratedImageBlock, right: Generate
         && areInlineMediaSourcesEqual(left.source, right.source)
         && left.meta === right.meta
         && areRoundSummariesEqual(left.roundSummary, right.roundSummary)
+}
+
+function areDisplayLinksBlocksEqual(left: DisplayLinksBlock, right: DisplayLinksBlock): boolean {
+    if (left.localId !== right.localId || left.createdAt !== right.createdAt || left.meta !== right.meta) {
+        return false
+    }
+    if (!areRoundSummariesEqual(left.roundSummary, right.roundSummary)) return false
+    if (left.urls.length !== right.urls.length) return false
+    for (let i = 0; i < left.urls.length; i += 1) {
+        if (left.urls[i]?.href !== right.urls[i]?.href || left.urls[i]?.title !== right.urls[i]?.title) {
+            return false
+        }
+    }
+    return true
 }
 
 function areCodexReviewBlocksEqual(left: CodexReviewBlock, right: CodexReviewBlock): boolean {
@@ -297,6 +314,11 @@ function reconcileBlock(block: ChatBlock, prevById: ChatBlocksById): ChatBlock {
     if (block.kind === 'generated-image') {
         const prevBlock = prev as GeneratedImageBlock
         return areGeneratedImageBlocksEqual(prevBlock, block) ? prevBlock : block
+    }
+
+    if (block.kind === 'display-links') {
+        const prevBlock = prev as DisplayLinksBlock
+        return areDisplayLinksBlocksEqual(prevBlock, block) ? prevBlock : block
     }
 
     if (block.kind === 'codex-review') {

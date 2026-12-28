@@ -72,7 +72,7 @@ A session that spawns other sessions with [`spawn_peer`](./peer-sessions.md#sess
 - A member in another directory or on another machine still appears under its leader, with its own project and machine on the row.
 - The group is placed by its leader: the leader's project folder, pin, and position in the order. Member activity does not move it.
 - With **Pin in-progress sessions**, a group moves to **In progress** when its leader or any member qualifies. Members do not move there on their own.
-- Search and filters apply to members too. A matching member is shown under its leader even when the leader itself does not match, and member lists are open while a search or **Unread only** is active.
+- Search and filters apply to members too. A matching member is shown under its leader even when the leader itself does not match, and member lists are open while a search or **Unread only** is active. The member count is the number of members listed under the leader, so members the current view hides are not counted. When none are listed there, the line is plain text and counts the globally pinned members that pass the current filters. A leader whose members are all hidden, such as archived members under **Show → Active only**, has no member line.
 - Opening a member opens its list. A member you pinned globally stays in the pinned section.
 - If the leader is deleted, or hidden by the **Show** setting, its members appear as ordinary rows.
 
@@ -93,6 +93,24 @@ Before dissolving, ask the leader for a closing summary. A leader's context is n
 The iOS app also groups members under their leader with waiting/working/unread counts, search/filter expansion, and **Dissolve group** (from the leader's context menu). The Android app lists members as ordinary rows.
 
 ## Text search
+
+On the Web, press `Ctrl+K` (`⌘+K` on macOS) to open and focus session search in
+a dialog over the current chat. Press the same shortcut again to switch
+between session details and message text while keeping the query. Use the up
+and down arrow keys to choose a result, then press Enter to open it. Enter
+opens the first result when none is highlighted, and Escape closes the dialog.
+The dialog keeps its query separate
+from the sidebar and opens results through the same navigation as the sidebar.
+Change the search shortcut under **Settings → Shortcuts**.
+
+Press `Ctrl+G` (`⌘+G` on macOS) to go to a session with unanswered agent
+questions, then to the next unread session when no questions remain, then to
+the next of the 10 sessions with the most recent user messages (using creation
+time for sessions with no user messages). The shortcut
+checks for new questions and unread activity on each press, across projects
+and runners. While the current session has pending questions, the shortcut
+cycles through its answer fields or available options and wraps to the first
+question after the last. Change it under **Settings → Shortcuts**.
 
 The search field has two scopes. The icon at its left edge switches between
 them.
@@ -136,11 +154,17 @@ matching rows.
 
 ## Filters and display settings
 
-- **Sort and filter** in the list toolbar holds the rarely changed view
-  choices: sort by last message (the default) or date created; **Active
-  first** (on by default); show all sessions, active only, or archived only;
-  and **Unread only**. The currently open session stays visible. Choices are
-  remembered locally, and a dot on the button marks a non-default view.
+- **Sort and filter** in the list toolbar lets you sort by last message
+  (the default) or date created, toggle **Active first** (on by default),
+  and filter by session status or **Unread only**. These filters keep the
+  open session visible. Choices are remembered locally, and a dot on the
+  button marks a non-default view.
+- **Online machines only** is an independent checkbox under **Show**. It
+  works with **All sessions**, **Active only**, and **Archived only**.
+  For example, choose **All sessions** and check **Online machines only**
+  to hide offline machines while keeping archived sessions on online machines.
+  If a machine goes offline, its sessions disappear from the list, but
+  the current conversation stays open.
 - **Machine** filters can be applied when more than one machine is present:
   chips under the toolbar on wide screens, a filter button in the toolbar on
   narrow ones. The selection is remembered locally in the browser and falls

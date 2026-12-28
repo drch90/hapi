@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockCursorSession = vi.hoisted(() => ({
     setPermissionMode: vi.fn(),
+    applyPermissionMode: vi.fn(async (_mode: string) => {}),
     setModel: vi.fn(),
     getModel: vi.fn(() => undefined as string | undefined),
     pushKeepAlive: vi.fn(),
@@ -92,6 +93,13 @@ vi.mock('./cursorUserMessageQueue', () => ({
     enqueueCursorUserMessage: vi.fn()
 }));
 
+vi.mock('@/claude/utils/startHappyServer', () => ({
+    startDisplayLinksLoopback: vi.fn(async () => ({
+        url: 'http://127.0.0.1:9/',
+        stop: vi.fn(),
+    })),
+}));
+
 import { runCursor } from './runCursor';
 import { enqueueCursorUserMessage } from './cursorUserMessageQueue';
 
@@ -127,6 +135,16 @@ describe('runCursor', () => {
         expect(lifecycleMock.markCrash).toHaveBeenCalledWith(harness.loopError);
         expect(lifecycleMock.setSessionEndReason).not.toHaveBeenCalledWith('completed');
         expect(lifecycleMock.cleanupAndExit).toHaveBeenCalled();
+    });
+
+    it('reports the newer mode when a picker change was replaced while pending', async () => {
+        await runCursor({ startedBy: 'runner', permissionMode: 'default' });
+        const onChanged = harness.loopArgs[0].onPermissionModeChanged as (mode: string) => void;
+        const setConfig = harness.session.rpcHandlerManager.registerHandler.mock.calls
+            .find(([method]) => method === 'set-session-config')?.[1] as (payload: unknown) => Promise<unknown>;
+        mockCursorSession.applyPermissionMode.mockImplementationOnce(async () => { onChanged('plan'); });
+
+        await expect(setConfig({ permissionMode: 'ask' })).resolves.toEqual({ applied: { permissionMode: 'plan' } });
     });
 
     it('queues user turns with the live session model after startup remap', async () => {

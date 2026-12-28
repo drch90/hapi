@@ -12,6 +12,26 @@ import org.junit.Assert.*
 
 @RunWith(AndroidJUnit4::class)
 class SessionReferenceInputTest {
+    @Test fun attachmentPasteKeepsReferenceChipsAndRejectsImportWhileDisabled() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val editor = SessionEditText(instrumentation.targetContext)
+            val wire = SessionReferences.markdown("Context", "session-id") + " keep this draft"
+            editor.syncValue(wire)
+            editor.setSelection(0, editor.text.length)
+            var pastes = 0
+            editor.pasteAttachments = { pastes++; true }
+
+            assertTrue(editor.onTextContextMenuItem(android.R.id.paste))
+            assertEquals(1, pastes)
+            assertEquals(wire, editor.serialize())
+            editor.isEnabled = false
+            editor.onTextContextMenuItem(android.R.id.paste)
+            assertEquals(1, pastes)
+            assertEquals(wire, editor.serialize())
+        }
+    }
+
     @Test fun disabledEditorKeepsReferencesAndRejectsInputActionsDuringShareImport() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.runOnMainSync {

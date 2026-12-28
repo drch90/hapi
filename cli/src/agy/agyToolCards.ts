@@ -74,33 +74,40 @@ export function mapAgyToolCall(message: ToolCall): ToolCall {
                 description: args.toolSummary
             });
             break;
+        case 'manage_task': {
+            const taskId = asText(args.TaskId);
+            if (!taskId || (args.Action !== 'status' && args.Action !== 'kill')) return message;
+            const action = args.Action === 'status' ? 'Check' : 'Stop';
+            // No command to show: the title carries the action, and an absent
+            // input renders the card's placeholder instead of a raw JSON block.
+            return {
+                ...message,
+                name: 'Bash',
+                title: `${action} background task (${taskId.split('/').at(-1)})`,
+                input: undefined
+            };
+        }
         case 'read_file':
-            name = 'Read';
-            input = compact({ file_path: args.Path });
-            break;
+            return { ...message, name: 'Read', input: compact({ file_path: args.Path }), kind: 'agy-numbered-read' };
         case 'edit_file': {
-            if (Array.isArray(args.Edits)) {
-                const edits = args.Edits
-                    .map(asRecord)
-                    .filter((edit): edit is Record<string, unknown> => edit !== null && typeof edit.Target === 'string' && typeof edit.Replacement === 'string')
-                    .map(edit => ({ old_string: edit.Target as string, new_string: edit.Replacement as string }));
-                if (edits.length > 1) {
-                    name = 'MultiEdit';
-                    input = compact({ file_path: args.Path, edits });
-                    break;
-                }
-                if (edits.length === 1) {
-                    name = 'Edit';
-                    input = compactKeepingEmpty(
-                        { file_path: args.Path, old_string: edits[0]!.old_string, new_string: edits[0]!.new_string },
-                        ['old_string', 'new_string']
-                    );
-                    break;
-                }
+            const edits = Array.isArray(args.Edits) ? args.Edits.flatMap((value: unknown) => {
+                const edit = asRecord(value);
+                return typeof edit?.Target === 'string' && typeof edit.Replacement === 'string'
+                    ? [{ old_string: edit.Target, new_string: edit.Replacement }]
+                    : [];
+            }) : [];
+            if (edits.length > 1) {
+                name = 'MultiEdit';
+                input = compact({ file_path: args.Path, edits });
+                break;
             }
             name = 'Edit';
             input = compactKeepingEmpty(
-                { file_path: args.Path, old_string: args.Target, new_string: args.Replacement },
+                {
+                    file_path: args.Path,
+                    old_string: edits[0]?.old_string ?? args.Target,
+                    new_string: edits[0]?.new_string ?? args.Replacement
+                },
                 ['old_string', 'new_string']
             );
             break;

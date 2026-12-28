@@ -4,6 +4,7 @@ import { COPILOT_AGENT_MODES, type CopilotAgentMode } from './copilotModes'
 import { CODEX_COLLABORATION_MODES, PERMISSION_MODES } from './modes'
 import { AgentConfigDescriptorSchema } from './agentConfig'
 import { githubPrIdentityKey, isValidGitHubHost } from './projectRegistry'
+import { SUPPORTED_LIVE_DISMISSAL_CAP } from './sessionSummary'
 
 export const PermissionModeSchema = z.enum(PERMISSION_MODES)
 export const CodexCollaborationModeSchema = z.enum(CODEX_COLLABORATION_MODES)
@@ -185,10 +186,37 @@ export type ExternalRefs = z.infer<typeof ExternalRefsSchema>
 
 export const MetadataSchema = z.object({
     path: z.string(),
+    // Opaque, machine-scoped grouping key for the repo `path` belongs to —
+    // CLI-computed at write time via git's own common-directory identity
+    // (identical whether the session's directory is a repo's primary
+    // checkout or any linked worktree of it). NEVER a display value:
+    // despite being path-shaped (it is frequently a real but unremarkable
+    // directory like a repo's own `.git`), it is not a project directory a
+    // user should ever see — `path`/`worktree.basePath` already carry the
+    // logical spelling Copy Path / New Session and any UI label must keep
+    // showing. Compare it for equality only. Deliberately git-repository-only:
+    // populated only when git's common directory actually resolves, and
+    // absent — never a realpath()-of-`path` substitute — for a plain,
+    // non-git directory, a discovery failure, or a session whose metadata
+    // predates the field. Grouping falls back to the existing path-based
+    // heuristic for any row where it's absent. tiann/hapi#2978.
+    //
+    // This is git's own raw subprocess output, re-anchored but not
+    // otherwise sanitized — it may contain any byte legal in a filename,
+    // including embedded newlines or other control characters (confirmed
+    // by direct repro: a crafted commondir file can make git report a
+    // common directory whose path contains one). Harmless today only
+    // because nothing reads this field for display yet; a future
+    // consumer (the sidebar grouping work this field exists for) must
+    // NOT assume it is line-oriented or safe to render as-is — compare
+    // it for byte equality only, same as every other consumer does now.
+    canonicalProjectKey: z.string().optional(),
     host: z.string(),
     version: z.string().optional(),
     name: z.string().optional(),
     titleLocked: z.boolean().optional(),
+    /** #372: why the padlock is set — user toggle vs name_once policy auto-lock. */
+    titleLockSource: z.enum(['user', 'name_once']).optional(),
     os: z.string().optional(),
     // Set when the title was chosen via the hapi change_title MCP tool. ACP
     // native session-title sync must not overwrite it, including after
@@ -208,6 +236,14 @@ export const MetadataSchema = z.object({
     translateInput: z.boolean().optional(),
     machineId: z.string().optional(),
     claudeSessionId: z.string().optional(),
+    // Fresh SessionStart persisted this id before Claude wrote a usable
+    // transcript. Hub reopen must start without a resume token until the
+    // first turn materializes the conversation.
+    claudeAwaitingTranscript: z.boolean().optional(),
+    // Unmaterialized Claude fork: hub reopen must recreate --resume <source>
+    // --fork-session until the child writes its first transcript.
+    claudePendingForkSourceId: z.string().optional(),
+    claudePendingForkResumeAt: z.string().optional(),
     // Earlier Claude session ids of this HAPI session (Claude rotates the id on
     // some resumes / local↔remote switches). Lets a resume by an older Claude
     // id find the same HAPI session instead of minting a duplicate.
@@ -247,6 +283,8 @@ export const MetadataSchema = z.object({
     geminiSessionId: z.string().optional(),
     opencodeSessionId: z.string().optional(),
     grokSessionId: z.string().optional(),
+    /** Set when a new Grok chat was created on a unified Grok Build alias; absent means `grok`. */
+    grokCommand: z.enum(['agent', 'cursor-agent']).optional(),
     agySessionId: z.string().optional(),
     /** Set while an agy session runs on `agy acp`; absent otherwise. */
     agyProtocol: z.literal('acp').optional(),
@@ -311,6 +349,8 @@ export const MetadataSchema = z.object({
     // reused by another process.
     hostStartMarker: z.string().optional(),
     hapiMcpUrl: z.string().url().optional(),
+    /** Durable shell display-links loopback; survives MCP bridge handoffs. */
+    hapiDisplayLinksUrl: z.string().url().optional(),
     startedBy: z.enum(['runner', 'terminal']).optional(),
     // 'running' | 'idle' | 'archived' (see shared/src/sessionLifecycle.ts).
     // 'idle' is written by the hub's keepalive-idle reconciler (tiann/hapi#1820)
@@ -428,6 +468,10 @@ export const MetadataSchema = z.object({
         boundaryLocalId: z.string().optional(), boundaryTurnId: z.string().optional(),
         nativeSessionId: z.string().optional(), spawnAttempted: z.boolean().optional()
     }).optional(),
+    /** CLI binary/package mtime this process started from; compare with its runner's (tiann/hapi#2057). */
+    startedCliMtimeMs: z.number().optional(),
+    /** Replies this process itself is watching for (`replyVia: caller`); the watch dies with it. */
+    peerReplyWaits: z.number().optional(),
     // A timed-out resume can still activate later; retain until native ready or proven stopped.
     codexResumePending: z.object({ machineId: z.string(), nativeSessionId: z.string() }).optional(),
     worktree: WorktreeMetadataSchema.optional(),
@@ -475,7 +519,11 @@ export const AgentStateRequestSchema = z.object({
     tool: z.string(),
     // Correlation only; replies use the request map key, never this tool id.
     toolCallId: z.string().optional(),
+    // The same Codex async question can be issued again when native history is replayed.
+    instanceId: z.string().optional(),
     arguments: z.unknown(),
+    // The producer matched this input to an observed transcript tool call.
+    inputInTranscript: z.boolean().optional(),
     createdAt: z.number().nullish()
 })
 
@@ -485,6 +533,8 @@ export const AgentStateCompletedRequestSchema = z.object({
     tool: z.string(),
     toolCallId: z.string().optional(),
     arguments: z.unknown(),
+    // The producer matched this input to an observed transcript tool call.
+    inputInTranscript: z.boolean().optional(),
     createdAt: z.number().nullish(),
     completedAt: z.number().nullish(),
     status: z.enum(['canceled', 'denied', 'approved', 'resolved']),
@@ -515,6 +565,18 @@ export const AgentStateSchema = z.object({
     // re-spawn in the same mode — notably 'pty', which has no agent terminal
     // otherwise (a reopened PTY session would silently fall back to 'remote').
     startingMode: z.enum(['local', 'remote', 'pty']).nullish(),
+    // Pi extension setStatus/setWidget output, keyed by extension key. Absent
+    // unless an extension has published something.
+    piExtensionUi: z.object({
+        status: z.record(z.string(), z.string()).nullish(),
+        widgets: z.record(z.string(), z.object({
+            lines: z.array(z.string()),
+            placement: z.enum(['aboveEditor', 'belowEditor'])
+        })).nullish()
+    }).nullish(),
+    // Status lines of Claude Code plugins, keyed by plugin name. Absent unless
+    // a plugin shows one.
+    claudePluginStatus: z.record(z.string(), z.string()).nullish(),
     requests: z.record(z.string(), AgentStateRequestSchema).nullish(),
     completedRequests: z.record(z.string(), AgentStateCompletedRequestSchema).nullish()
 })
@@ -572,6 +634,26 @@ export const TeamStateSchema = z.object({
 
 export type TeamState = z.infer<typeof TeamStateSchema>
 
+/** Last `AGENT_NOTIFY_SUMMARY` footer the agent emitted (see `notifyAttention`). */
+export const SessionNotifySignalSchema = z.object({
+    status: z.string(),
+    at: z.number(),
+    note: z.string().nullable().default(null)
+})
+
+/** Operator's manual unblock acknowledgement (#1717). */
+export const SessionBlockedAckSchema = z.object({
+    at: z.number(),
+    reason: z.string(),
+    // Bounded by SUPPORTED_LIVE_DISMISSAL_CAP (#1717 cold-review rounds
+    // 22-24): a key must stay dismissed-but-live for as long as its request
+    // (or the current footer) is tracked at all, and `AgentState.requests`
+    // has no enforced limit, so this is a generous practical ceiling, not a
+    // derived one — a cap tied to an unrelated preview limit rejected a
+    // full-session snapshot at 202 genuinely live dismissals.
+    keys: z.array(z.string().max(256)).max(SUPPORTED_LIVE_DISMISSAL_CAP).nullish()
+})
+
 export const ThreadGoalStatusSchema = z.enum([
     'active',
     'paused',
@@ -613,13 +695,17 @@ export const DecryptedMessageSchema = z.object({
     localId: z.string().nullable(),
     content: z.unknown(),
     createdAt: z.number(),
+    /** When the HUB received this message, vs `createdAt`'s runner clock
+     *  (#1717). The blocked clear boundary is a hub stamp, so only this can be
+     *  ordered against it. Optional: older hubs and senders omit it. */
+    receivedAt: z.number().nullable().optional(),
     invokedAt: z.number().nullable().optional(),
     scheduledAt: z.number().nullable().optional(),
     // Dispatching waits for native receipt; indeterminate requires user resolution.
     deliveryState: z.enum(['dispatching', 'indeterminate']).optional(),
     // A live dispatch is still unconfirmed, but is not an invitation to resend.
     deliveryPending: z.literal(true).optional(),
-    // Live signal via messages-consumed (steered:true); not persisted by the hub.
+    // Live signal via messages-consumed (steered:true); not part of messages read from the hub.
     steered: z.boolean().optional()
 })
 
@@ -629,7 +715,8 @@ export type DecryptedMessage = z.infer<typeof DecryptedMessageSchema>
 export const BackgroundTaskSchema = z.object({
     id: z.string(),
     type: z.string(),
-    description: z.string()
+    description: z.string(),
+    callId: z.string().optional()
 })
 
 export type BackgroundTask = z.infer<typeof BackgroundTaskSchema>
@@ -655,6 +742,32 @@ export const SessionSchema = z.object({
     agentStateVersion: z.number(),
     thinking: z.boolean(),
     thinkingAt: z.number(),
+    // Monotonic hub-issued counter, bumped on every `thinking`/
+    // `thinkingConfirmed` transition (#1717 cold-review round 27). `thinkingAt`
+    // is the CLI's clamped alive-report time, not a hub-issued revision — two
+    // transitions processed within the same clamped-to-"now" millisecond (a
+    // CLI reconnect replaying buffered ticks, or plain bad luck) can carry
+    // the SAME `thinkingAt`, which a strict `>` ordering check cannot then
+    // tell apart. This counter can't collide: it increments once per
+    // transition regardless of wall-clock resolution. Optional so an older
+    // hub's objects (reconstructed before this field existed) still parse;
+    // defaults to 0 wherever read.
+    thinkingRevision: z.number().optional(),
+    // One value per hub process (#1717 cold-review round 30); see
+    // `SessionCache.hubGeneration`. `thinkingRevision` resets to 0 on a
+    // restart, but a restarted hub's counter can tick past 0 again before a
+    // reconnecting client's first update lands — the zero-exception alone
+    // only covers the instant nothing has ticked yet. This lets a client
+    // detect "this came from a different process" directly, regardless of
+    // what the revision number itself reads.
+    hubGeneration: z.string().optional(),
+    // False only during the hub's optimistic queue-to-delivery grace window
+    // (#1717 cold-review round 22): `markMessageQueued` sets `thinking: true`
+    // before the CLI has confirmed it ever saw the prompt, so a reply
+    // cancelled in that window never genuinely started a turn. Absent on
+    // older hubs and once the CLI confirms, so a client that ignores it keeps
+    // today's behaviour.
+    thinkingConfirmed: z.boolean().optional(),
     activeTurnStartedAt: z.number().nullable().optional(),
     backgroundTaskCount: z.number().optional(),
     backgroundTasks: z.array(BackgroundTaskSchema).optional(),
@@ -671,6 +784,16 @@ export const SessionSchema = z.object({
     // full-session payloads and hand-built Session literals stay valid.
     todosUpdatedAt: z.number().optional(),
     teamStateUpdatedAt: z.number().optional(),
+    /** Last agent notify footer. Drives the session list's blocked chrome;
+     *  nullish on hubs that have not seen a footer for this session yet. */
+    lastNotify: SessionNotifySignalSchema.nullish(),
+    /** Operator dismissed blocked chrome up to this point; newer blockers still
+     *  count. See `SessionBlockedAck`. */
+    blockedAck: SessionBlockedAckSchema.nullish(),
+    /** Monotonic watermark for `lastNotify` / `blockedAck` (#1717). Both ride
+     *  full-session snapshots on two SSE streams, so a client needs an ordering
+     *  key to reject a stale snapshot that would revive a cleared blocker. */
+    notifyUpdatedAt: z.number().int().nonnegative().safe().optional(),
     model: z.string().nullable().optional().default(null),
     modelReasoningEffort: z.string().nullable().optional().default(null),
     effort: z.string().nullable().optional().default(null),
@@ -806,6 +929,15 @@ export const SessionPatchSchema = z.object({
     lastUserMessageAt: z.number().optional(),
     active: z.boolean().optional(),
     thinking: z.boolean().optional(),
+    thinkingConfirmed: z.boolean().optional(),
+    thinkingAt: z.number().optional(),
+    // Monotonic ordering value for `thinking`/`thinkingConfirmed` (#1717
+    // cold-review round 27); see `Session.thinkingRevision`. A wall-clock
+    // `thinkingAt` cannot order two transitions that land in the same
+    // clamped-to-"now" millisecond — this hub-issued counter always can.
+    thinkingRevision: z.number().optional(),
+    // See `Session.hubGeneration` (#1717 cold-review round 30).
+    hubGeneration: z.string().optional(),
     activeTurnStartedAt: z.number().nullable().optional(),
     activeAt: z.number().optional(),
     updatedAt: z.number().optional(),
@@ -1098,3 +1230,21 @@ export const SteerQueuedMessageResponseSchema = z.discriminatedUnion('status', [
 ])
 
 export type SteerQueuedMessageResponse = z.infer<typeof SteerQueuedMessageResponseSchema>
+
+/**
+ * One stretch of a turn split by steers, carried as `segments` on the turn's
+ * single stats record. A value the agent does not report is absent.
+ */
+export const RoundSegmentSchema = z.object({
+    /** The message that opened this segment; absent on the first one. */
+    steer_local_id: z.string().optional(),
+    duration_ms: z.number().nonnegative(),
+    /** Prompt tokens, cache included. */
+    input_tokens: z.number().int().nonnegative().optional(),
+    /** Generated tokens, reasoning included. */
+    output_tokens: z.number().int().nonnegative().optional(),
+    generation_ms: z.number().int().positive().optional(),
+    generation_output_tokens: z.number().int().positive().optional()
+})
+
+export type RoundSegment = z.infer<typeof RoundSegmentSchema>

@@ -28,7 +28,8 @@ differences, pairing and features currently available through the web.
   persist on the device per hub/namespace; read state syncs across clients in that
   hub/namespace. Mark all read includes visible session records outside the current
   filters. Resume/reopen can return another session ID; navigation and drafts
-  follow the returned ID.
+  follow the returned ID. Rename offers AI title generation when the hub
+  advertises it; session export supports JSON/Markdown with save/share actions.
 - **Session groups:** global pins precede In progress (thinking, background
   work or pending requests), Active, then workspace history. Workspace identity
   includes the machine and the worktree's base path. Project pins stay first

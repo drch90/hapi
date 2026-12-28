@@ -1,4 +1,6 @@
+import type { RoundSegment } from '@hapi/protocol/schemas';
 import type { AgentFlavor } from '@hapi/protocol';
+import type { BackgroundWorkRef } from '@hapi/protocol/backgroundWork';
 import type { InlineMediaSource } from '@/modules/common/inlineMediaSource';
 
 export type McpEnvVar = {
@@ -37,9 +39,10 @@ export type PromptContent =
     };
 
 export type PlanItem = {
+    id?: string;
     content: string;
     priority: 'high' | 'medium' | 'low';
-    status: 'pending' | 'in_progress' | 'completed';
+    status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
 };
 
 export type AgentRoundModelUsage = {
@@ -58,6 +61,8 @@ export type AgentRoundSummary = {
     /** Assistant output + reasoning and provider-active time, excluding tools/compaction. */
     generationMs?: number;
     generationOutputTokens?: number;
+    /** Set only for a round split by a steer. */
+    segments?: RoundSegment[];
 };
 
 export type AgentMessage =
@@ -77,7 +82,7 @@ export type AgentMessage =
         nativeName?: string;
         nativeArgs?: unknown;
     }
-    | { type: 'tool_result'; id: string; output: unknown; status: 'completed' | 'failed' }
+    | { type: 'tool_result'; id: string; output: unknown; status: 'completed' | 'failed'; background?: BackgroundWorkRef }
     | {
         type: 'usage';
         inputTokens: number;
@@ -122,6 +127,12 @@ export type PermissionResponse =
     | { outcome: 'selected'; optionId: string }
     | { outcome: 'cancelled' };
 
+export const ACP_REQUEST_ABORT_REASON = {
+    agentCancelled: 'agent-cancelled',
+    locallyCancelled: 'locally-cancelled',
+    connectionClosed: 'connection-closed'
+} as const;
+
 /** Agent-initiated `elicitation/create` in form mode (structured user input). */
 export type FormElicitationRequest = {
     sessionId: string;
@@ -135,6 +146,8 @@ export type FormElicitationRequest = {
     message: string;
     /** JSON-Schema-like object schema; shape is owned by the agent. */
     requestedSchema: unknown;
+    /** Aborted if the request is withdrawn, cancelled locally, or its ACP connection closes. */
+    signal?: AbortSignal;
 };
 
 export type FormElicitationContent = Record<string, string | number | boolean | string[]>;

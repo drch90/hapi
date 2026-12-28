@@ -1,4 +1,5 @@
 import type { AgentEventBlock, AgentReasoningBlock, AgentTextBlock, ChatBlock, CliOutputBlock, CodexReviewBlock, RoundSummary, ToolCallBlock, ToolPermission, UserTextBlock } from '@/chat/types'
+import type { RoundSegment } from '@hapi/protocol/schemas'
 import type { TracedMessage } from '@/chat/tracer'
 import { createCliOutputBlock, isCliOutputText, mergeCliOutputBlocks } from '@/chat/reducerCliOutput'
 import { parseMessageAsEvent } from '@/chat/reducerEvents'
@@ -148,7 +149,47 @@ function mapAgentRunStatusToToolState(status: string | null): ToolCallBlock['too
     return 'running'
 }
 
-function attachCodexRoundSummaryToLatestGroup(blocks: ChatBlock[], summary: RoundSummary): void {
+/**
+ * Puts each segment of a steered turn on the replies it covers: the last one
+ * joins the turn's totals, the earlier ones go before the steer that ended them.
+ */
+function attachRoundSegments(blocks: ChatBlock[], tailIndex: number, summary: RoundSummary, segments: RoundSegment[] | undefined): void {
+    if (!segments) return
+    const isUser = (block: ChatBlock) => block.kind === 'user-text' || (block.kind === 'cli-output' && block.source === 'user')
+    const tail = blocks[tailIndex]
+    const steerIndexOf = (steerLocalId: string | undefined) =>
+        steerLocalId ? blocks.findLastIndex(block => block.kind === 'user-text' && block.localId === steerLocalId) : -1
+    // The last segment belongs to the reply that follows the final steer; with
+    // no such reply the summary block is the last reply before the steer and
+    // keeps the whole-turn totals without a segment.
+    const lastSteerIndex = steerIndexOf(segments[segments.length - 1].steer_local_id)
+    if (tail && tailIndex > lastSteerIndex && tail.kind !== 'user-text' && tail.kind !== 'agent-event' && tail.roundSummary) {
+        tail.roundSummary = { ...tail.roundSummary, segment: { ...segments[segments.length - 1], last: true } }
+    }
+    const models = Object.keys(summary.modelUsage)
+    for (let segmentIndex = segments.length - 1; segmentIndex > 0; segmentIndex -= 1) {
+        const steerIndex = steerIndexOf(segments[segmentIndex].steer_local_id)
+        if (steerIndex === -1) return
+        let firstIndex = -1
+        for (let index = steerIndex - 1; index >= 0 && !isUser(blocks[index]); index -= 1) {
+            if (blocks[index].kind !== 'agent-event') firstIndex = index
+            else if (firstIndex !== -1) break
+        }
+        if (firstIndex === tailIndex) continue
+        const target = blocks[firstIndex]
+        if (!target || target.kind === 'user-text' || target.kind === 'agent-event') continue
+        target.roundSummary = {
+            // Codex already reported this side's own requests.
+            ...(target.roundSummary?.provider === 'codex'
+                ? target.roundSummary
+                : { provider: summary.provider, modelUsage: models.length === 1 ? { [models[0]]: {} } : {} }),
+            segment: { ...segments[segmentIndex - 1], last: false }
+        }
+    }
+}
+
+/** Returns the index of the block that carries the summary, or -1. */
+function attachCodexRoundSummaryToLatestGroup(blocks: ChatBlock[], summary: RoundSummary): number {
     type SummaryTargetBlock = Exclude<ChatBlock, UserTextBlock | AgentEventBlock>
     const isSummaryTarget = (block: ChatBlock): block is SummaryTargetBlock =>
         block.kind !== 'user-text'
@@ -162,7 +203,7 @@ function attachCodexRoundSummaryToLatestGroup(blocks: ChatBlock[], summary: Roun
     if (targetIndex === -1 && summary.usage) {
         for (let index = blocks.length - 1; index >= 0 && isSummaryTarget(blocks[index]); index -= 1) {
             const meta = blocks[index].meta
-            if (isObject(meta) && typeof meta.codexTurnId === 'string') return
+            if (isObject(meta) && typeof meta.codexTurnId === 'string') return -1
         }
         targetIndex = blocks.length - 1
     }
@@ -171,7 +212,7 @@ function attachCodexRoundSummaryToLatestGroup(blocks: ChatBlock[], summary: Roun
         if (!isSummaryTarget(blocks[index])) break
         firstIndex = index
     }
-    if (firstIndex === -1) return
+    if (firstIndex === -1) return -1
 
     const firstBlock = blocks[firstIndex]
     if (isSummaryTarget(firstBlock)) {
@@ -179,7 +220,7 @@ function attachCodexRoundSummaryToLatestGroup(blocks: ChatBlock[], summary: Roun
         if (previousSummary?.turnId && summary.turnId && previousSummary.turnId !== summary.turnId) {
             for (let index = targetIndex + 1; index < blocks.length && isSummaryTarget(blocks[index]); index += 1) {
                 const meta = blocks[index].meta
-                if (isObject(meta) && meta.codexTurnId === previousSummary.turnId) return
+                if (isObject(meta) && meta.codexTurnId === previousSummary.turnId) return -1
             }
         }
         const previous = previousSummary?.provider === 'codex'
@@ -191,6 +232,7 @@ function attachCodexRoundSummaryToLatestGroup(blocks: ChatBlock[], summary: Roun
             durationMs: summary.durationMs ?? previous?.durationMs
         }
     }
+    return firstIndex
 }
 
 function isTerminalAgentRunState(state: ToolCallBlock['tool']['state']): boolean {
@@ -645,25 +687,27 @@ export function reduceTimeline(
                 continue
             }
             if (msg.content.type === 'turn-summary') {
-                const summary = msg.content.summary as RoundSummary
+                const { segments, ...summary } = msg.content.summary as RoundSummary
                 const target = latestSummaryTarget(blocks)
                 if (target) target.roundSummary = mergeAgyRequestSummary(target.roundSummary, summary)
                 else if (summary.agyRequestIds?.length) pendingAgySummary = mergeAgyRequestSummary(pendingAgySummary, summary)
+                attachRoundSegments(blocks, target ? blocks.indexOf(target) : -1, summary, segments)
                 continue
             }
             if (msg.content.type === 'turn-duration') {
                 if (msg.content.provider === 'codex') {
                     // The pair rides conditionally: a later usage summary must
                     // not wipe a duration summary's generation fields.
-                    const durationContent = msg.content as { generationMs?: unknown; generationOutputTokens?: unknown }
+                    const durationContent = msg.content as { generationMs?: unknown; generationOutputTokens?: unknown; segments?: RoundSegment[] }
                     const generationMs = typeof durationContent.generationMs === 'number' ? durationContent.generationMs : undefined
                     const generationOutputTokens = typeof durationContent.generationOutputTokens === 'number' ? durationContent.generationOutputTokens : undefined
                     const generation = generationMs !== undefined && generationOutputTokens !== undefined
                         ? { generationMs, generationOutputTokens } : {}
-                    attachCodexRoundSummaryToLatestGroup(blocks, {
+                    const summary: RoundSummary = {
                         provider: 'codex', turnId: msg.content.turnId as string, modelUsage: {}, numTurns: 1, durationMs: msg.content.durationMs as number,
                         ...generation
-                    })
+                    }
+                    attachRoundSegments(blocks, attachCodexRoundSummaryToLatestGroup(blocks, summary), summary, durationContent.segments)
                     continue
                 }
                 const targetId = msg.content.targetMessageId
@@ -1039,6 +1083,19 @@ export function reduceTimeline(
                     continue
                 }
 
+                if (c.type === 'display-links') {
+                    blocks.push({
+                        kind: 'display-links',
+                        id: `${msg.id}:${idx}`,
+                        localId: msg.localId,
+                        createdAt: msg.createdAt,
+                        invokedAt: msg.invokedAt,
+                        urls: c.urls,
+                        meta: msg.meta
+                    })
+                    continue
+                }
+
                 if (c.type === 'reasoning') {
                     const streamId = nonBlank(c.streamId)
                     if (streamId) {
@@ -1222,6 +1279,8 @@ export function reduceTimeline(
                     })()
 
                     const existing = toolBlocksById.get(c.tool_use_id)
+                    const keepsCompletedResult = c.background?.moment === 'start'
+                        && existing?.tool.background?.moment === 'complete'
                     const block = ensureToolBlock(blocks, toolBlocksById, c.tool_use_id, {
                         createdAt: msg.createdAt,
                         invokedAt: msg.invokedAt,
@@ -1232,7 +1291,8 @@ export function reduceTimeline(
                         name: permissionEntry?.toolName ?? (c.commandExecution ? 'CodexBash' : 'Tool'),
                         input: existing?.tool.input ?? permissionEntry?.input ?? c.commandExecution?.input ?? null,
                         description: null,
-                        permission
+                        permission,
+                        background: c.background
                         // NOTE: no agentTimestamp seed here. execStartedAt must
                         // only ever originate from a tool_use entry; the tool_use
                         // path backfills it via setEarliestExecStartedAt. Seeding
@@ -1248,13 +1308,13 @@ export function reduceTimeline(
                             executionDurationMs: c.commandExecution.durationMs ?? block.tool.executionDurationMs,
                             ...(!existing ? { startedAt: null, startUnavailable: true } : {})
                         } : {}),
-                        result: c.content,
-                        completedAt: msg.createdAt,
+                        result: keepsCompletedResult ? existing?.tool.result : c.content,
+                        completedAt: keepsCompletedResult ? existing?.tool.completedAt ?? msg.createdAt : msg.createdAt,
                         // Only a real Claude timestamp — never the hub receive
                         // time — so toolDurationMs never subtracts two clocks.
                         // Null here leaves the tool on the hub-time fallback.
-                        execCompletedAt: msg.agentTimestamp ?? null,
-                        state: c.is_error ? 'error' : 'completed'
+                        execCompletedAt: keepsCompletedResult ? existing?.tool.execCompletedAt ?? null : msg.agentTimestamp ?? null,
+                        state: keepsCompletedResult ? existing?.tool.state ?? 'completed' : (c.is_error ? 'error' : 'completed')
                     }
                     continue
                 }

@@ -4,7 +4,7 @@ import {
     getPermissionModeOptionsForFlavor,
     type CopilotAgentMode
 } from '@hapi/protocol'
-import { ComposerPrimitive, useAui, useAuiState } from '@assistant-ui/react'
+import { ComposerPrimitive, useAui, useAuiState, type Attachment } from '@assistant-ui/react'
 import { flushTapSync } from '@assistant-ui/tap'
 import {
     type ChangeEvent as ReactChangeEvent,
@@ -17,11 +17,15 @@ import {
     useCallback,
     useEffect,
     useImperativeHandle,
+    useLayoutEffect,
     useMemo,
     useRef,
     useState
 } from 'react'
+import type { CodexQuestionSubmission } from '@/components/ToolCard/CodexQuestionSubmission'
 import { useNarrowViewport } from '@/hooks/useNarrowViewport'
+import { CloseIcon } from '@/components/icons'
+import { isLongMessage, type LongPaste } from '@/lib/longMessage'
 import { isDictateHotkeyBlockedTarget, shouldInvokeComposerDictateShortcut } from '@/lib/composerDictateShortcut'
 import { useChatShortcuts } from '@/hooks/useChatShortcuts'
 import { formatChatShortcut, isChatShortcutEvent, isGlobalChatShortcutInScope, matchesChatShortcut } from '@/lib/chatShortcuts'
@@ -46,11 +50,13 @@ import { supportsEffort, supportsModelChange, usesModelReasoningEffort, PI_THINK
 import type { PiThinkingLevel } from '@hapi/protocol'
 import { markSkillUsed } from '@/lib/recent-skills'
 import { useComposerDraft } from '@/hooks/useComposerDraft'
-import type { AttachmentDraftInput } from '@/lib/composer-attachment-drafts'
+import { saveDraftAttachments, type AttachmentDraftInput } from '@/lib/composer-attachment-drafts'
 import { persistInactiveComposerAttachments, setComposerDraftSnapshot, updateComposerDraftTextSnapshot, attachmentDraftRevision, resetInactiveComposerAttachmentVisibility } from '@/lib/composer-draft-transfer'
 import { useComposerEnterBehavior } from '@/hooks/useComposerEnterBehavior'
 import { FloatingOverlay } from '@/components/ChatInput/FloatingOverlay'
 import { Autocomplete } from '@/components/ChatInput/Autocomplete'
+import { ClaudePluginStatus } from '@/components/AssistantChat/ClaudePluginStatus'
+import { PiExtensionUi } from '@/components/AssistantChat/PiExtensionUi'
 import { StatusBar, type StatusBarInputTranslation } from '@/components/AssistantChat/StatusBar'
 import {
     ComposerButtons,
@@ -76,6 +82,7 @@ import { resolveMessageDeliveryMode, type ComposerSendIntent } from '@/lib/messa
 import type { MessageDeliveryMode } from '@hapi/protocol'
 import { moveAttachmentId, orderItemsById, reconcileAttachmentOrder, replaceAttachmentId, type AttachmentDropPosition } from '@/lib/attachmentOrder'
 import type { AttachmentRetryHandler } from './AttachmentItem'
+import { isAskUserQuestionToolName } from '@/components/ToolCard/askUserQuestion'
 
 export interface TextInputState {
     text: string
@@ -93,6 +100,31 @@ export function getComposerEscapeAction(input: {
     if (input.threadIsRunning) return 'abort'
     if (input.isExpanded) return 'collapse'
     return null
+}
+
+/**
+ * Enter key after IME / Shift+Enter / suggestions / Alt+Enter queue are handled.
+ *
+ * Expanded composer always uses newline semantics (long-form drafting) even when
+ * Settings → Chat → Enter behavior is `send`. Collapsed honors that setting.
+ * Ctrl/Cmd+Enter sends in newline (or expanded) mode; plain modifiers otherwise
+ * are ignored (and the caller still preventDefaults in send mode).
+ */
+export type ComposerEnterKeyAction = 'send' | 'newline' | 'ignore'
+
+export function resolveComposerEnterKeyAction(input: {
+    composerEnterBehavior: 'send' | 'newline'
+    isExpanded: boolean
+    ctrlOrMeta: boolean
+    altKey: boolean
+}): ComposerEnterKeyAction {
+    const insertNewline = input.isExpanded || input.composerEnterBehavior === 'newline'
+    if (insertNewline) {
+        if (input.ctrlOrMeta && !input.altKey) return 'send'
+        return 'newline'
+    }
+    if (!input.ctrlOrMeta && !input.altKey) return 'send'
+    return 'ignore'
 }
 
 /**
@@ -323,7 +355,10 @@ export function HappyComposer(props: {
     active?: boolean
     allowSendWhenInactive?: boolean
     thinking?: boolean
+    workingLabel?: string | null
+    activeTurnStartedAt?: number | null
     agentState?: AgentState | null
+    pendingRequestReceipts?: ReadonlyMap<string, CodexQuestionSubmission['status']>
     onPendingRequestClick?: (requestId: string) => void
     /** Quick toggle for hub input translation; omitted when the hub has no provider. */
     inputTranslation?: StatusBarInputTranslation
@@ -452,7 +487,10 @@ export function HappyComposer(props: {
         active = true,
         allowSendWhenInactive = false,
         thinking = false,
+        workingLabel,
+        activeTurnStartedAt,
         agentState,
+        pendingRequestReceipts,
         onPendingRequestClick,
         inputTranslation,
         backgroundTaskCount,
@@ -653,6 +691,8 @@ export function HappyComposer(props: {
     // failed mutation reports back. Keep monotonic interaction generations so
     // history still wins over a visually identical empty composer.
     const userEditGenerationRef = useRef(0)
+    const pasteUploadRef = useRef<{ cancelled: boolean } | null>(null)
+    const [isUploadingPaste, setIsUploadingPaste] = useState(false)
     const userScheduleGenerationRef = useRef(0)
     const userAttachmentGenerationRef = useRef(0)
     const observedAttachmentIdsRef = useRef(new Set(attachments.map((attachment) => attachment.id)))
@@ -699,7 +739,7 @@ export function HappyComposer(props: {
         onEdit: handleRichEdit,
     } = useRichComposerBridge(api, setInputState, sendError, onClearSendError, recordUserEdit)
 
-    const attachmentDrafts = orderedAttachments.flatMap((attachment) => {
+    const toAttachmentDrafts = (items: readonly Attachment[]) => items.flatMap((attachment) => {
         if (!attachment.file) return []
         const upload = attachment as typeof attachment & { path?: string; previewUrl?: string; uploadSessionId?: string }
         return [{
@@ -710,6 +750,7 @@ export function HappyComposer(props: {
             uploadSessionId: upload.uploadSessionId,
         }]
     })
+    const attachmentDrafts = toAttachmentDrafts(orderedAttachments)
     const attachmentRevision = attachmentDraftRevision(attachmentDrafts)
     const latestComposerTextRef = useRef(composerText)
     latestComposerTextRef.current = composerText
@@ -746,7 +787,7 @@ export function HappyComposer(props: {
             pendingSchedule,
             scratchlistMode: props.scratchlistMode ?? false,
         })
-    const canSend = (hasText || hasAnyAttachments) && attachmentsReady && !controlsDisabled
+    const canSend = (hasText || hasAnyAttachments) && attachmentsReady && !controlsDisabled && !isUploadingPaste
 
     useEffect(() => {
         if (!sessionId) return
@@ -1048,7 +1089,17 @@ export function HappyComposer(props: {
         haptic('light')
     }, [api, suggestions, inputState, autocompletePrefixes, autocompleteSkillNames, haptic, richMentionsEnabled, handleUserEdit])
 
-    const abortDisabled = controlsDisabled || isAborting || !threadIsRunning
+    const handleSessionMentionDrop = useCallback((mention: { id: string; title: string }) => {
+        if (mention.id === sessionId) return
+        handleUserEdit()
+        richInputRef.current?.insertSessionMention(mention, [])
+    }, [handleUserEdit, sessionId])
+
+    const canAbortRun = threadIsRunning || (
+        active && agentFlavor === 'opencode'
+        && Object.values(agentState?.requests ?? {}).some(request => isAskUserQuestionToolName(request.tool))
+    )
+    const abortDisabled = controlsDisabled || isAborting || !canAbortRun
     const switchDisabled = controlsDisabled || isSwitching || !controlledByUser
     const showSwitchButton = Boolean(controlledByUser && onSwitchToRemote)
     const showTerminalButton = Boolean(onTerminal || terminalUnsupported)
@@ -1201,6 +1252,7 @@ export function HappyComposer(props: {
     }, [pendingSendIntentRef])
 
     const handleSend = useCallback(async (intent: ComposerSendIntent = 'default') => {
+        if (pasteUploadRef.current) return
         if (dictationActive && (dictation.status === 'connected' || dictation.status === 'connecting')) {
             const canDirectSend = dictation.status === 'connected'
                 && dictationDirectSendEligible({
@@ -1365,6 +1417,9 @@ export function HappyComposer(props: {
         props.onVoiceSessionResolved,
     ])
 
+    // Queue or Steer only differ while a turn is running; scheduled sends always queue.
+    const sendMenu = Boolean(props.thinking) && !pendingSchedule
+
     const flushAndSend = useCallback((intent: ComposerSendIntent = 'default') => {
         void handleSend(intent)
     }, [handleSend])
@@ -1417,18 +1472,28 @@ export function HappyComposer(props: {
             return
         }
 
-        // Only plain Enter (no modifiers) sends; other modifier combos are ignored
+        // Collapsed: honor Settings Enter behavior. Expanded: always newline
+        // (plain Enter inserts; Ctrl/Cmd+Enter or the send button submits).
+        // Chat shortcut send (above) still wins when configured.
         if (key === 'Enter') {
-            if (composerEnterBehavior === 'newline') {
-                if ((e.ctrlKey || e.metaKey) && !e.altKey && canSend) {
-                    e.preventDefault()
-                    flushAndSend()
-                    setShowContinueHint(false)
-                }
+            const action = resolveComposerEnterKeyAction({
+                composerEnterBehavior,
+                isExpanded,
+                ctrlOrMeta: e.ctrlKey || e.metaKey,
+                altKey: e.altKey,
+            })
+            if (action === 'newline') {
+                return
+            }
+            // Newline/expanded Ctrl/Cmd+Enter with canSend=false must not
+            // preventDefault — RichComposerInput inserts a <br> when the
+            // parent leaves Enter unhandled (pre-#1403 newline-mode behavior).
+            const newlineSemantics = isExpanded || composerEnterBehavior === 'newline'
+            if (action === 'send' && !canSend && newlineSemantics) {
                 return
             }
             e.preventDefault()
-            if (!e.ctrlKey && !e.altKey && !e.metaKey && canSend) {
+            if (action === 'send' && canSend && !e.repeat) {
                 flushAndSend()
                 setShowContinueHint(false)
             }
@@ -1467,7 +1532,7 @@ export function HappyComposer(props: {
             const action = getComposerEscapeAction({
                 showSettings,
                 hasSuggestions: suggestions.length > 0,
-                threadIsRunning,
+                threadIsRunning: canAbortRun,
                 isExpanded,
             })
             if (action) {
@@ -1498,7 +1563,7 @@ export function HappyComposer(props: {
         moveDown,
         clearSuggestions,
         handleSuggestionSelect,
-        threadIsRunning,
+        canAbortRun,
         handleAbort,
         onPermissionModeChange,
         permissionMode,
@@ -1535,10 +1600,95 @@ export function HappyComposer(props: {
         }))
     }, [])
 
+    const [longPaste, setLongPaste] = useState<(LongPaste & { generation: number }) | null>(null)
+    const textAttachmentsEnabled = active && !controlsDisabled && pendingSchedule == null && props.attachmentsEnabled !== false
+    const canAttachLongPaste = textAttachmentsEnabled && !isUploadingPaste && longPaste?.draft === composerText
+        && draftHydration.complete && draftHydration.sessionId === sessionId
+        && longPaste.generation === userEditGenerationRef.current
+
+    useLayoutEffect(() => () => {
+        if (pasteUploadRef.current) pasteUploadRef.current.cancelled = true
+    }, [api, sessionId, textAttachmentsEnabled, props.scratchlistMode])
+
+    const handleRichTextPaste = useCallback((paste: LongPaste | null) => {
+        setLongPaste(textAttachmentsEnabled && paste ? { ...paste, generation: userEditGenerationRef.current } : null)
+    }, [textAttachmentsEnabled])
+
+    const handleAttachLongPaste = async () => {
+        if (!canAttachLongPaste || !longPaste || pasteUploadRef.current) return
+        // The reactive store can still show the upload in progress when addAttachment resolves.
+        const composer = api.composer().__internal_getRuntime?.()
+        const { text, draft, start, end, generation } = longPaste
+        if (!composer || composer.getState().text !== draft) return
+
+        const file = new File([text], 'pasted-text.txt', { type: 'text/plain' })
+        const upload = { cancelled: false }
+        pasteUploadRef.current = upload
+        setIsUploadingPaste(true)
+        setLongPaste(null)
+        const releaseSend = () => {
+            if (pasteUploadRef.current !== upload) return
+            pasteUploadRef.current = null
+            setIsUploadingPaste(false)
+        }
+        let chipShown = false
+        const unsubscribe = composer.subscribe(() => {
+            const state = composer.getState()
+            if (state.text !== draft) upload.cancelled = true
+            if (state.attachments.some((item) => item.file === file)) {
+                chipShown = true
+            } else if (chipShown) {
+                // The user removed the chip: the text stays inline and can be sent now.
+                upload.cancelled = true
+                releaseSend()
+            }
+        })
+        const draftUnchanged = () => !upload.cancelled && composer.getState().text === draft
+            && generation === userEditGenerationRef.current
+        try {
+            const uploaded = await composer.addAttachment(file).then(() => true, (error) => {
+                console.error('Error attaching pasted text:', error)
+                return false
+            })
+            const current = composer.getState()
+            const attachment = current.attachments.find((item) => item.file === file)
+            const path = (attachment as { path?: string } | undefined)?.path
+            if (uploaded && attachment?.status.type === 'requires-action' && typeof path === 'string' && path.length > 0 && draftUnchanged()) {
+                // The shortened text is saved separately from attachment drafts.
+                const saved = !sessionId || (typeof indexedDB !== 'undefined' && await saveDraftAttachments(
+                    sessionId, toAttachmentDrafts(orderItemsById(current.attachments, attachmentOrderRef.current)),
+                ).then(() => true, () => false))
+                if (saved && draftUnchanged() && composer.getState().attachments.includes(attachment)) {
+                    composer.setText(draft.slice(0, start) + draft.slice(end))
+                    return
+                }
+            }
+            const index = composer.getState().attachments.findIndex((item) => item.file === file)
+            if (index >= 0) await composer.getAttachmentByIndex(index).remove()
+        } catch (error) {
+            console.error('Error completing pasted text attachment:', error)
+        } finally {
+            unsubscribe()
+            releaseSend()
+        }
+    }
+
     const handlePaste = useCallback(async (e: ReactClipboardEvent<HTMLTextAreaElement | HTMLDivElement>) => {
         const files = Array.from(e.clipboardData?.files || [])
 
-        if (files.length === 0) return
+        if (files.length === 0) {
+            const target = e.currentTarget
+            if (!(target instanceof HTMLTextAreaElement)) return
+            const text = e.clipboardData.getData('text/plain')
+            // The textarea stores LF only; the file keeps the clipboard's line endings.
+            const inserted = text.replace(/\r\n?/g, '\n')
+            const start = target.selectionStart
+            const draft = target.value.slice(0, start) + inserted + target.value.slice(target.selectionEnd)
+            setLongPaste(textAttachmentsEnabled && isLongMessage(inserted)
+                ? { text, draft, start, end: start + inserted.length, generation: userEditGenerationRef.current + 1 }
+                : null)
+            return
+        }
 
         // The backend rejects scheduledAt + attachments (per-CLI upload dir is
         // torn down before a mature emit could read the files). The button-based
@@ -1559,7 +1709,7 @@ export function HappyComposer(props: {
         } catch (error) {
             console.error('Error adding pasted file:', error)
         }
-    }, [api, pendingSchedule])
+    }, [api, pendingSchedule, textAttachmentsEnabled])
 
     // Opens (or closes) the settings sheet. `section` anchors the sheet to a
     // single section ('model' / 'effort'); the gear passes nothing = full sheet.
@@ -2407,6 +2557,8 @@ export function HappyComposer(props: {
         t
     ])
 
+    const piExtensionUi = agentFlavor === 'pi' && active !== false ? agentState?.piExtensionUi : null
+    const claudePluginStatus = agentFlavor === 'claude' && active !== false && !controlledByUser ? agentState?.claudePluginStatus : null
     const shellClassName = isExpanded
         ? `z-[60] flex min-h-0 flex-col bg-[var(--app-bg)] px-3 ${bottomPaddingClass} max-sm:fixed max-sm:inset-x-0 max-sm:top-0 max-sm:h-[var(--tg-viewport-stable-height,var(--app-viewport-height,100dvh))] max-sm:pt-[calc(0.5rem+env(safe-area-inset-top))] sm:absolute sm:inset-0 sm:pt-2`
         : `bg-[var(--app-bg)] px-3 ${bottomPaddingClass} pt-2`
@@ -2431,7 +2583,10 @@ export function HappyComposer(props: {
                         active={active}
                         machineId={machineId}
                         thinking={thinking}
+                        workingLabel={workingLabel}
+                        activeTurnStartedAt={activeTurnStartedAt}
                         agentState={agentState}
+                        pendingRequestReceipts={pendingRequestReceipts}
                         onPendingRequestClick={onPendingRequestClick}
                         inputTranslation={inputTranslation}
                         backgroundTaskCount={backgroundTaskCount}
@@ -2487,6 +2642,9 @@ export function HappyComposer(props: {
                         </div>
                     ) : null}
 
+                    <PiExtensionUi state={piExtensionUi} placement="aboveEditor" />
+                    <ClaudePluginStatus status={claudePluginStatus} />
+
                     <div
                         className={`flex overflow-hidden rounded-[20px] bg-[var(--app-secondary-bg)] ${
                             isExpanded ? 'min-h-0 flex-1' : ''
@@ -2498,6 +2656,25 @@ export function HappyComposer(props: {
                         <div className={`flex min-w-0 flex-1 flex-col ${
                             isExpanded ? 'min-h-0' : ''
                         }`}>
+                            {canAttachLongPaste ? (
+                                <div className="flex items-center justify-end gap-1 px-4 pt-2 text-xs">
+                                    <button
+                                        type="button"
+                                        onClick={handleAttachLongPaste}
+                                        className="rounded-md px-2 py-1 font-medium text-[var(--app-link)] hover:bg-[var(--app-subtle-bg)]"
+                                    >
+                                        {t('composer.longPaste.attach')}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setLongPaste(null)}
+                                        aria-label={t('composer.longPaste.dismiss')}
+                                        className="rounded-md p-1 text-[var(--app-hint)] hover:bg-[var(--app-subtle-bg)]"
+                                    >
+                                        <CloseIcon className="h-4 w-4" />
+                                    </button>
+                                </div>
+                            ) : null}
                             {attachments.length > 0 ? (
                                 <div className={`flex flex-wrap gap-2 px-4 pt-3 ${
                                     isExpanded ? 'max-h-[35%] shrink-0 overflow-y-auto' : ''
@@ -2536,6 +2713,8 @@ export function HappyComposer(props: {
                                             onMirrorChange={handleRichMirrorChange}
                                             onKeyDown={handleKeyDown}
                                             onPaste={handlePaste}
+                                            onTextPaste={handleRichTextPaste}
+                                            onSessionMentionDrop={handleSessionMentionDrop}
                                             onFocus={() => engageRichComposerFue()}
                                             resolveSessionMentionTooltip={resolveSessionMentionTooltip}
                                             onEdit={handleRichEdit}
@@ -2605,6 +2784,7 @@ export function HappyComposer(props: {
 
                             <ComposerButtons
                                 canSend={canSend}
+                                sendMenu={sendMenu}
                                 controlsDisabled={controlsDisabled}
                                 showSettingsButton={showSettingsButton}
                                 settingsButtonRef={settingsButtonRef}
@@ -2675,6 +2855,7 @@ export function HappyComposer(props: {
                                 dictationCanDirectSend={dictationCanDirectSend}
                                 controlsDisabled={controlsDisabled}
                                 onSend={handleSend}
+                                sendMenu={sendMenu}
                                 onVoiceToggle={effectiveVoiceToggle ?? (() => {})}
                                 voiceLabel={voiceLabel}
                                 fillHeight={primaryFillHeight}
@@ -2682,6 +2863,7 @@ export function HappyComposer(props: {
                             />
                         </div>
                     </div>
+                    <PiExtensionUi state={piExtensionUi} placement="belowEditor" />
                 </ComposerPrimitive.Root>
             </div>
         </div>

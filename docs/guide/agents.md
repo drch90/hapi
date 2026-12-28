@@ -39,16 +39,16 @@ Steer, effort and history controls apply to sessions under remote control. The w
 | Claude Code | ✓ | ✓ | Fork current point | ✓ | ✓ |
 | Codex | ✓ | ✓ (reasoning effort) | Fork (no rewind) | ✓ | ✓ |
 | Cursor Agent | ✓ (ACP sessions) | — | — | — | ✓ |
-| Grok Build | — | ✓ | Probed | — | — |
+| Grok Build | ✓ | ✓ | Probed | — | — |
 | GitHub Copilot | — | ✓ | — | — | — |
 | Kimi | — | ✓ | — | — | — |
 | OpenCode | ✓ | ✓ (reasoning effort) | Probed (OpenCode v2) | — | ✓ |
 | DeepSeek Harness | — | — | — | — | — |
-| Antigravity | ✓ (ACP) | ✓ | — | — | — |
-| Pi | ✓ | ✓ | Probed | — | ✓ |
+| Antigravity | ✓ (ACP sessions) | ✓ | — | — | — |
+| Pi | ✓ | ✓ | Probed | ✓ | ✓ |
 
 - **Steer** delivers a queued message into the running turn instead of waiting for it to end. See [Composer](./composer.md).
-- **Fork / rewind** use the agent's native history; **Branch** starts a new Claude Code or Codex session from a Claude Code or Codex conversation's visible history, optionally switching agents. See [Conversation history](./conversation-history.md).
+- **Fork / rewind** use the agent's native history; **Branch** starts a new Claude Code or Codex session from a Claude Code, Codex or Pi conversation's visible history, optionally switching agents. See [Conversation history](./conversation-history.md).
 - **Import local history** brings sessions started outside HAPI into the session list. See [Import local sessions](./import-local-sessions.md).
 
 Source: `STEERING_SUPPORTED_FLAVORS` in `shared/src/modes.ts`, `shared/src/flavors.ts`, and the per-agent history capabilities in `shared/src/conversationHistory.ts`.
@@ -122,7 +122,7 @@ Local images are read through the authenticated session file API. The referenced
 
 Reachable HTTP(S) images load directly in the browser. The 10 MiB session-file limit applies to local images, not remote image URLs.
 
-In Web/PWA, successfully loaded Markdown images can be clicked, tapped, or opened from the keyboard to launch the same zoomable fullscreen viewer used by `display_image`. Images keep their inline presentation and `no-referrer` behavior. Loading and failed-image fallbacks do not open a viewer.
+In Web/PWA, successfully loaded Markdown images can be clicked, tapped, or opened from the keyboard to launch the same zoomable fullscreen viewer used by `display_image`. Images keep their inline presentation and `no-referrer` behavior. Loading and failed-image fallbacks do not open a viewer. Failed images explain whether the file is missing, too large, unsupported, inaccessible, or temporarily unavailable. Recoverable failures offer a Retry action; unsafe or out-of-workspace paths do not.
 
 #### Using display_image
 
@@ -241,6 +241,8 @@ Interactive TUI-only commands (`/config`, `/mcp`, `/sandbox`, `/btw`, `/rewind`,
 - **Local mode** - Run `hapi cursor` from terminal. Full interactive experience.
 - **Remote mode** - Spawn from web/phone when no terminal. New Cursor sessions use `agent acp` with HAPI permission approval, plan/question UI, and richer tool updates. Legacy sessions created before the ACP migration may still resume via the old `agent -p` stream-json path temporarily.
 
+Cursor plan proposals show as a plan card with one-shot Allow / Deny, and a pending plan or question marks the session as waiting for input. Incremental todo updates merge into the current list, cancelled tasks keep their status, and an empty update clears the list.
+
 ### Model errors
 
 Cursor sometimes reports a transient model error inside a turn instead of failing it. HAPI detects these, shows a banner in the chat and an indicator in the session list, and sends a notification. **Bridge & retry** re-sends your last message as a one-shot recovery prompt; a new message from you always takes precedence. The hub owner can opt in to automatic retry (off by default).
@@ -266,6 +268,8 @@ Tracking issue: [tiann/hapi#784](https://github.com/tiann/hapi/issues/784).
 ## Grok Build
 
 HAPI can run the official Grok Build CLI locally and control the same coding session remotely from the Web/PWA.
+
+New sessions prefer unified Grok Build 2.x. If it replaced Cursor in place and is only reachable as `agent` or `cursor-agent`, HAPI uses that command and reopens the session with it. Existing sessions, including `hapi grok --resume <id>`, keep using `grok`.
 
 ### Install
 
@@ -347,6 +351,8 @@ For a new local session, HAPI supplies a UUID with `grok --session-id`, so the s
 
 When the Grok CLI build advertises them, HAPI uses Grok's ACP extension methods to fork the conversation (current point or from an earlier message, via `_x.ai/session/fork`) and to rewind the conversation to an earlier prompt (via `_x.ai/rewind/*`). Capabilities are probed per session, so older builds simply hide these controls.
 
+Remote **Steer** sends the queued text with `_x.ai/interject` while a normal prompt is still running, and Grok folds it into that turn. Slash commands, a waiting approval, and a message whose mode differs from the turn stay queued. A CLI build that does not implement the method leaves the message queued for the next turn.
+
 ### Model and effort controls
 
 The Create page discovers Grok's ACP model catalog and the reasoning-effort choices advertised for each model. Remote sessions can switch both model and effort between turns; HAPI applies them through ACP `session/set_model` and `session/set_mode`. From the terminal, pick them at launch with `--model <model>` and `--effort <level>`.
@@ -417,7 +423,7 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
 
 ## Other agents
 
-- **Claude Code** (`hapi claude`) — local sessions wrap the native TUI, remote sessions run the `claude` CLI with stream-json input/output. The effort level can change without restarting Claude. With an updated CLI, Hub and client, use a queued message's **Steer** action (or explicit send-and-steer in supported clients) to supply guidance during a remote turn. The current tool finishes normally before the guidance takes effect. Clients that follow the Hub default use its Queue/Steer preference; automatic steering keeps messages queued while an approval or question is pending. Unconfirmed guidance is never automatically resent after process failure: check the conversation before explicitly retrying it. [Claude Code docs](https://docs.anthropic.com/en/docs/claude-code)
+- **Claude Code** (`hapi claude`) — local sessions wrap the native TUI, remote sessions run the `claude` CLI with stream-json input/output. The effort level can change without restarting Claude. With an updated CLI, Hub and client, use a queued message's **Steer** action (or explicit send-and-steer in supported clients) to supply guidance during a remote turn. The current tool finishes normally before the guidance takes effect. Clients that follow the Hub default use its Queue/Steer preference; automatic steering keeps messages queued while an approval or question is pending. Unconfirmed guidance is never automatically resent after process failure: check the conversation before explicitly retrying it. Plugin status lines appear above the message box, with clickable web links. [Claude Code docs](https://docs.anthropic.com/en/docs/claude-code)
 - **Codex** (`hapi codex`) — OpenAI's Codex CLI, with terminal/Web control and a dedicated `plan` mode. See [Codex shared sessions](./codex-shared-sessions.md) for resume, terminal-exit behavior, and launch options. [openai/codex](https://github.com/openai/codex)
   The composer remembers and toggles **fast mode** (Codex's fast service tier) for remote sessions. Remote sessions also load the MCP servers configured in your Codex config alongside HAPI's own tools. To use a custom model catalog, set `HAPI_CODEX_MODEL_CATALOG_JSON` to an absolute path (or `~/…`); HAPI passes it to Codex as `model_catalog_json` unless you already pass that setting with `-c`.
 
@@ -445,7 +451,7 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   still require user answers) so switching back leaves no standing grants.
 
   HAPI attaches its self-session MCP tools (`change_title`, `session_job`,
-  `skill_lookup`) and peer-session MCP tools (`list_peers`, `inspect_peer`,
+  `skill_lookup`) and peer-session MCP tools (`list_peers`, `search_peers`, `inspect_peer`,
   `ping_peer`, `spawn_peer`; set `HAPI_DISABLE_PEER_TOOLS=1` on the runner to
   disable) via the ACP MCP bridge (with `hapi` requested eagerly so schemas are
   available on the first turn), appends HAPI session guidance via Antigravity's
@@ -465,6 +471,13 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   from ACP `usage_update` notifications without adding billable token totals,
   while per-turn usage feeds response summaries and the Usage dashboard (which
   also recovers completed native calls from linked conversations).
+
+  HAPI exposes peer MCP tools when `agy acp` reports 1.5.27 or newer, where
+  ACP MCP permission requests and denials are supported. Older or unknown
+  runtimes keep the self-session tools and the peer CLI instructions.
+  `HAPI_DISABLE_PEER_TOOLS` disables both paths. The MCP bridge is loaded
+  before the first turn; explicit conversation grants stay scoped to the
+  verified tool and conversation, and forced-review requests still ask.
   [Google Antigravity](https://antigravity.google)
 
 - **Pi** (`hapi pi`) — the Pi coding agent running as `pi --mode rpc` (JSON-line RPC over piped stdio); remote-control only, no local TUI input path. [earendil-works/pi](https://github.com/earendil-works/pi)
@@ -480,7 +493,7 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
 
   Pi sessions include a `hapi_display_image` tool for showing local PNG, JPEG, GIF, or WebP images up to 25 MiB in the chat. Images returned by Pi tools render inline even when the selected model has no vision support. The display tool also returns image bytes to Pi's model context.
 
-  On Pi versions with built-in MCP support (0.99+), HAPI also exposes its peer-session tools through Pi: `list_peers`, `inspect_peer`, `ping_peer`, and `spawn_peer`. Calls that read another session, send to it, or spawn a session require confirmation in the HAPI UI. `HAPI_DISABLE_PEER_TOOLS=1` hides the tools and keeps the disabled citation guidance in the system prompt.
+  On Pi versions with built-in MCP support (0.99+), HAPI also exposes its peer-session tools through Pi: `list_peers`, `search_peers`, `inspect_peer`, `ping_peer`, and `spawn_peer`. Calls that read another session, send to it, or spawn a session require confirmation in the HAPI UI. `HAPI_DISABLE_PEER_TOOLS=1` hides the tools and keeps the disabled citation guidance in the system prompt.
 
 ## Related
 

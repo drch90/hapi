@@ -86,7 +86,11 @@ struct ChatSubBlockView: View {
     var body: some View {
         switch block {
         case .userText(let value):
-            UserTextBlockView(block: value)
+            if let receipt = value.sessionReceipt {
+                SessionReceiptBlockView(id: value.id, receipt: receipt)
+            } else {
+                UserTextBlockView(block: value)
+            }
         case .agentText(let value):
             AgentTextBlockView(block: value, isStreaming: isStreaming)
         case .agentReasoning(let value):
@@ -97,6 +101,8 @@ struct ChatSubBlockView: View {
             CliOutputBlockView(block: value)
         case .generatedImage(let value):
             GeneratedImageBlockView(block: value)
+        case .displayLinks(let value):
+            DisplayLinksBlockView(block: value)
         case .codexReview(let value):
             CodexReviewBlockView(block: value)
         case .toolCall(let value):

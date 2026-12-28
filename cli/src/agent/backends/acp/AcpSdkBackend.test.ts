@@ -377,7 +377,7 @@ describe('AcpSdkBackend', () => {
             }
         });
 
-        expect(capturedRequestId).toMatch(/^tool-approve#[0-9a-f-]{36}$/);
+        expect(capturedRequestId).toMatch(/^tool-approve_[0-9a-f-]{36}$/);
     });
 
     it('delivers agy tool identities before a permission in the same stdout chunk', async () => {
@@ -1980,6 +1980,15 @@ describe('AcpSdkBackend', () => {
         backend.registerExtensionRequestHandler('cursor/ask_question', handler);
 
         expect(registered.get('cursor/ask_question')).toBe(handler);
+
+        // Non-blocking extensions also arrive as notification frames; blocking ones must not.
+        const notify = vi.fn().mockResolvedValue({});
+        backend.registerExtensionRequestHandler('cursor/update_todos', notify, true);
+        const incoming = backend as unknown as { handleNotification(method: string, params: unknown): void };
+        incoming.handleNotification('cursor/update_todos', { todos: [], merge: false });
+        incoming.handleNotification('cursor/ask_question', {});
+        expect(notify).toHaveBeenCalledWith({ todos: [], merge: false }, null);
+        expect(handler).not.toHaveBeenCalled();
     });
 
     it('beginSoftSteerPrompt sends concurrent session/prompt without cancel', () => {
@@ -2066,13 +2075,65 @@ describe('AcpSdkBackend', () => {
 
         const steer = backend.beginSoftSteerPrompt('session-1', [{ type: 'text', text: 'pivot now' }]);
         void steer.completed.then(() => events.push('completed'));
-        await steer.answered;
+        expect(await steer.answered).toBe('answered');
         events.push('answered');
         await vi.waitFor(() => expect(releaseDrain).toBeTypeOf('function'));
         expect(events).toEqual(['answered']);
         releaseDrain();
         await steer.completed;
         expect(events).toEqual(['answered', 'completed']);
+    });
+
+    it('beginSoftSteerPrompt tells a refusal from a lost answer before it drains late output', async () => {
+        const backend = new AcpSdkBackend({ command: 'agent' });
+        const backendInternal = backend as unknown as {
+            transport: {
+                sendRequestWithDispatch: () => { dispatched: Promise<void>; completed: Promise<unknown> };
+                close: () => Promise<void>;
+            } | null;
+            isProcessingMessage: boolean;
+            waitForSessionUpdateQuiet: (quietMs: number, timeoutMs: number) => Promise<void>;
+            drainLateBuffers: () => Promise<void>;
+        };
+        backendInternal.isProcessingMessage = true;
+        const drains: Array<() => void> = [];
+        backendInternal.waitForSessionUpdateQuiet = () => new Promise((resolve) => { drains.push(resolve); });
+        backendInternal.drainLateBuffers = async () => {};
+        const refusal = Object.assign(new Error('waiting for a permission answer'), { code: -32603 });
+        const lost = new Error('ACP transport closed');
+        Object.defineProperty(lost, ACP_INDETERMINATE_SYMBOL, { value: true });
+        let failure: Error = refusal;
+        backendInternal.transport = {
+            sendRequestWithDispatch: () => ({ dispatched: Promise.resolve(), completed: Promise.reject(failure) }),
+            close: async () => {}
+        };
+        const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+        const refused = backend.beginSoftSteerPrompt('session-1', [{ type: 'text', text: 'pivot now' }]);
+        expect(await refused.answered).toBe('refused');
+        await vi.waitFor(() => expect(drains).toHaveLength(1));
+        drains[0]!();
+        await expect(refused.completed).rejects.toBe(refusal);
+
+        failure = lost;
+        backendInternal.isProcessingMessage = true;
+        const unknown = backend.beginSoftSteerPrompt('session-1', [{ type: 'text', text: 'pivot now' }]);
+        expect(await unknown.answered).toBe('lost');
+        await vi.waitFor(() => expect(drains).toHaveLength(2));
+        drains[1]!();
+        await expect(unknown.completed).rejects.toBe(lost);
+
+        backendInternal.isProcessingMessage = true;
+        backendInternal.transport = {
+            sendRequestWithDispatch: () => ({ dispatched: Promise.resolve(), completed: Promise.resolve({ stopReason: 'cancelled' }) }),
+            close: async () => {}
+        };
+        const cancelled = backend.beginSoftSteerPrompt('session-1', [{ type: 'text', text: 'pivot now' }]);
+        expect(await cancelled.answered).toBe('cancelled');
+        await vi.waitFor(() => expect(drains).toHaveLength(3));
+        drains[2]!();
+        await expect(cancelled.completed).resolves.toBe('cancelled');
+        warn.mockRestore();
     });
 
     it('beginSoftSteerPrompt drains buffered output after completion', async () => {

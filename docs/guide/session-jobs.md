@@ -27,6 +27,8 @@ Jobs enrich **Layer 0** session summaries (same layer as cite / inspect / ping).
 
 ## When to attach
 
+**Reconnect safety.** A terminal wake retries while the runner reconnects. An uncertain Codex startup is not permission to stop or archive its process. `--detach` separates the supervisor from the launching shell, not from OS service limits or cleanup. For jobs that must survive an explicit archive or loss of their SSH connection, run the workload under an independent supervisor and attach its progress instead.
+
 **Default is not to attach.** A job is worth the operator's list chrome only when a process must keep running after this agent goes idle *and* someone would reopen the chat to ask "how's it doing?". Short work — tests, builds, installs, typechecks, one-shot scripts — never belongs here, even when the command takes a while.
 
 Attach a job **before** (or immediately when) you start process-shaped work that will keep running after the agent goes idle:
@@ -273,7 +275,14 @@ When the hub accepts terminal status (and the opt-in was set on that run):
 3. Otherwise resumes the owning session if inactive (same resume path as `ping-peer`).
 4. Posts a message naming job key, status, last detail, plus optional `--wake-prompt`. It is tagged `sentFrom: 'hapi-system'` and renders as a quiet status line, not as operator input.
 
-This does **not** treat heartbeats as thinking. Default remains off: `--wake-on-terminal` is only for batches the operator asked to be woken for, never a default on every `job run`.
+This does **not** treat heartbeats as thinking.
+
+Keep jobs meter-only by default; do not add `--wake-on-terminal` to every `job run`. Choose it yourself according to the task, without operator approval:
+
+- Enable it when the terminal state needs your follow-up: continue the next batch or chunk, check in at a deadline, verify terminal artifacts, or diagnose a failure and retry.
+- Leave it off when the terminal state needs no further action from you.
+
+Write `--wake-prompt` as an actionable next step for the resumed session: what to check and what to do next.
 
 ## Progress honesty (tiers)
 

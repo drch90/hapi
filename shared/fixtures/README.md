@@ -8,16 +8,18 @@ documents below. Native clients (iOS `HapiProtocol`, Android
 `:core:protocol`) port the same logic and must reproduce the expectations
 from the inputs exactly.
 
-Three suites:
+Four suites:
 
 | Suite | Pins | Web source of truth |
 |-------|------|---------------------|
 | `chat/` | message decode/render pipeline (normalize → reduce → group) | `web/src/chat/` |
 | `sse/` | `session-updated` versioned-patch application | `applySessionDetailPatch` in `web/src/lib/sessionPatch.ts` |
 | `pagination/` | message window: paging cursors, epoch resets, optimistic sends, trims | `web/src/lib/message-window-store.ts` + `web/src/lib/messages.ts` |
+| `receipts/` | reading a `[hapi receipt]` message back into its parts | `parseSessionReceiptMessage` in `shared/src/sessionReceipts.ts` |
 
 Never edit the JSON by hand — edit the case definitions in
-`web/scripts/fixtures/` (`cases/`, `sse/cases.ts`, `pagination/cases.ts`) and
+`web/scripts/fixtures/` (`cases/`, `sse/cases.ts`, `pagination/cases.ts`,
+`receipts/cases.ts`) and
 regenerate.
 
 ## Layout
@@ -28,6 +30,7 @@ shared/fixtures/
 ├── chat/<name>.json         # one fixture per case
 ├── sse/<name>.json
 ├── pagination/<name>.json
+├── receipts/<name>.json
 ├── catalogs/modes.json      # reference tables (see Catalogs below)
 └── README.md
 ```
@@ -71,11 +74,11 @@ cases do not bump the version.
 Runs the real web pipeline (`normalizeDecryptedMessage` → `reduceChatBlocks`
 → `buildVisibleChatBlocks`) over wire messages, then projects.
 
-## Document schema (`fixtureVersion: 1`)
+## Document schema (`fixtureVersion: 2`)
 
 ```jsonc
 {
-    "fixtureVersion": 1,
+    "fixtureVersion": 2,
     "name": "claude-assistant-text",        // equals the file name
     "description": "…",
     "input": {
@@ -121,6 +124,7 @@ that carry it.
 | `cli-output` | `localId`, `text`, `source` (`'user' \| 'assistant'`) |
 | `codex-review` | `localId`, `review` (verbatim normalized review object) |
 | `generated-image` | `localId`, `imageId`, `fileName`, `mimeType` |
+| `display-links` | `localId`, `urls` (`{ href, title? }[]`) |
 | `agent-event` | `event` — the normalized AgentEvent object verbatim (`type` + typed payload fields) |
 | `tool-call` | `localId`, `tool`, `children?` (recursively projected; omitted when empty) |
 | `tool-group` (visibleBlocks only) | `firstToolId`, `lastToolId`, `tools` (projected `tool-call` blocks in order; membership + order + count) |
@@ -163,11 +167,11 @@ Pins the versioned-patch algorithm for `session-updated` events carrying a
 algorithm"). Expectations are computed by the real web fold —
 `applySessionDetailPatch` in `web/src/lib/sessionPatch.ts`.
 
-## Document schema (`fixtureVersion: 1`)
+## Document schema (`fixtureVersion: 2`)
 
 ```jsonc
 {
-    "fixtureVersion": 1,
+    "fixtureVersion": 2,
     "name": "metadata-newer-version-applied",   // equals the file name
     "description": "…",
     "initialSession": { /* full Session as cached before the first patch */ },
@@ -231,11 +235,11 @@ trimming (contract: `docs/api/client-contract/pagination.md`). Expectations
 are recorded from the real web store (`web/src/lib/message-window-store.ts`)
 driven by a scripted ApiClient.
 
-## Document schema (`fixtureVersion: 1`)
+## Document schema (`fixtureVersion: 2`)
 
 ```jsonc
 {
-    "fixtureVersion": 1,
+    "fixtureVersion": 2,
     "name": "older-page-epoch-mismatch-resets",   // equals the file name
     "description": "…",
     "ops": [ /* operation script, in order; see below */ ],
@@ -299,6 +303,34 @@ native ports should still break full ties with an ASCII id comparison.
 
 ---
 
+# Receipt suite (`receipts/`)
+
+Pins how a `[hapi receipt]` message (the hub posting a peer's reply into the
+session that asked for it) is read back, so clients can show it as a card
+instead of the text written for the agent.
+
+```jsonc
+{
+    "fixtureVersion": 2,
+    "name": "single-reply",       // equals the file name
+    "description": "…",
+    "text": "[hapi receipt] Worker …",
+    "expected": {                 // or null: show the text as it is
+        "childSessionId": "…",
+        "childName": "…",
+        "covers": 1,              // how many messages this answers
+        "replies": [ { "text": "…", "truncated": false } ],   // oldest first
+        "unanswered": [ { "type": "no-reply" | "canceled" } | { "type": "died", "reason": "…" } ]
+    }
+}
+```
+
+Only a message with `meta.sentFrom === "hapi-system"` is read this way: a
+person can send the same words. The quote limit (8000) counts UTF-16 code
+units.
+
+---
+
 # Catalogs
 
 `catalogs/` holds reference tables generated from `shared/src` modules (not
@@ -341,3 +373,4 @@ the stored expectations or from canonical serialization:
   `catalogs/modes.json` from `shared/src/modes.ts` and compares)
 - `web/src/lib/sessionPatch.fixtures.test.ts` — sse suite
 - `web/src/lib/message-window-store.fixtures.test.ts` — pagination suite
+- `web/src/lib/sessionReceipts.fixtures.test.ts` — receipt suite

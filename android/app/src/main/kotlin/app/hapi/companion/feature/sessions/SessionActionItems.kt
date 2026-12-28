@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -18,6 +20,7 @@ internal fun SessionActionItems(
     id: String, title: String, active: Boolean, pinned: Boolean, globalPinned: Boolean,
     dismiss: () -> Unit, rename: () -> Unit, pin: (PinMode) -> Unit, unread: () -> Unit,
     archive: () -> Unit, reopen: () -> Unit, delete: () -> Unit, newInDirectory: (() -> Unit)? = null,
+    reopenDisabledReason: String? = null, reopenHint: String? = null,
 ) {
     val context = LocalContext.current
 
@@ -33,7 +36,14 @@ internal fun SessionActionItems(
     newInDirectory?.let { ActionItem(dismiss, R.string.sessions_new_in_directory, it) }
     if (active) ActionItem(dismiss, R.string.sessions_action_archive, archive)
     else {
-        ActionItem(dismiss, R.string.sessions_action_reopen, reopen)
+        DropdownMenuItem(
+            text = { Column {
+                Text(stringResource(R.string.sessions_action_reopen))
+                (reopenDisabledReason ?: reopenHint)?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+            } },
+            enabled = reopenDisabledReason == null,
+            onClick = { dismiss(); reopen() },
+        )
         ActionItem(dismiss, R.string.sessions_action_delete, delete)
     }
 }

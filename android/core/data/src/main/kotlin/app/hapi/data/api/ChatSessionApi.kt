@@ -2,14 +2,18 @@ package app.hapi.data.api
 
 import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.CancelMessageResponse
+import app.hapi.protocol.wire.CursorChatStoreStatus
 import app.hapi.protocol.wire.RetryIndeterminateMessageResponse
 import app.hapi.protocol.wire.CodexModelsResponse
 import app.hapi.protocol.wire.CursorModelsResponse
 import app.hapi.protocol.wire.DeleteUploadResponse
 import app.hapi.protocol.wire.FeaturesResponse
 import app.hapi.protocol.wire.FileSearchResponse
+import app.hapi.protocol.wire.GrokReasoningEffortResponse
 import app.hapi.protocol.wire.HubSettingsResponse
 import app.hapi.protocol.wire.ForkConversationResponse
+import app.hapi.protocol.wire.OpencodeReasoningEffortResponse
+import app.hapi.protocol.wire.PiModelsResponse
 import app.hapi.protocol.wire.ResumeSessionResponse
 import app.hapi.protocol.wire.RewindConversationResponse
 import app.hapi.protocol.wire.SendMessageRequest
@@ -35,6 +39,18 @@ interface AttachmentUploadApi {
         mimeType: String,
     ): UploadFileResponse
 
+    /**
+     * Progress-reporting overload for slow mobile uplinks. Defaults to
+     * delegating to the 4-argument overload so test fakes need not change.
+     */
+    suspend fun uploadFile(
+        sessionId: String,
+        filename: String,
+        contentBase64: String,
+        mimeType: String,
+        onProgress: ((bytesWritten: Long, totalBytes: Long) -> Unit)?,
+    ): UploadFileResponse = uploadFile(sessionId, filename, contentBase64, mimeType)
+
     /** `POST /api/sessions/:id/upload/delete` — best-effort orphan cleanup. */
     suspend fun deleteUpload(sessionId: String, path: String): DeleteUploadResponse
 }
@@ -52,7 +68,6 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi {
     suspend fun getAgentModelDirectory(sessionId: String, flavor: String, machineId: String?, refresh: Boolean = false): app.hapi.protocol.wire.AgentModelDirectory
     suspend fun getAgentEffortDirectory(sessionId: String, flavor: String): app.hapi.protocol.wire.AgentEffortDirectory
     suspend fun setProviderModel(sessionId: String, provider: String, modelId: String)
-    suspend fun setServiceTier(sessionId: String, serviceTier: String)
     suspend fun setCollaborationMode(sessionId: String, mode: String)
     suspend fun setCopilotAgentMode(sessionId: String, mode: String)
     /** `POST /model-error/bridge|acknowledge`; throws when the hub or the CLI refuses [eventId]. */
@@ -90,6 +105,13 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi {
 
     /** `POST /api/sessions/:id/resume` — the returned id may differ (superseding spawn). */
     suspend fun resumeSession(sessionId: String, permissionMode: String? = null): ResumeSessionResponse
+
+    /**
+     * `GET /api/sessions/:id/cursor-chat-store` — runner capability probe for
+     * the Cursor reopen gate. Throws (old runner / offline) → callers treat as
+     * unknown status: soft-allow reopen with an unverified hint.
+     */
+    suspend fun getCursorChatStoreStatus(sessionId: String): CursorChatStoreStatus
 
     /**
      * `POST /api/sessions/:id/fork` (`ForkConversationRequestSchema`).
@@ -136,11 +158,34 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi {
     /** `POST /api/sessions/:id/model-reasoning-effort` (codex, opencode) — null clears. */
     suspend fun setModelReasoningEffort(sessionId: String, modelReasoningEffort: String?)
 
+    /**
+     * `POST /api/sessions/:id/service-tier` (codex) — `'standard' | 'fast'`
+     * only (the hub schema rejects anything else, null included); an explicit
+     * `'standard'` persists Fast-off distinctly from an untouched session.
+     */
+    suspend fun setServiceTier(sessionId: String, serviceTier: String)
+
     /** `GET /api/sessions/:id/codex-models` (RPC-wrapped: check `success`). */
     suspend fun getSessionCodexModels(sessionId: String): CodexModelsResponse
 
+    /** `GET /api/sessions/:id/opencode-reasoning-effort-options` (RPC-wrapped). */
+    suspend fun getSessionOpencodeReasoningEffortOptions(sessionId: String): OpencodeReasoningEffortResponse
+
+    /** `GET /api/sessions/:id/grok-reasoning-effort-options` (RPC-wrapped). */
+    suspend fun getSessionGrokReasoningEffortOptions(sessionId: String): GrokReasoningEffortResponse
+
+    /** `GET /api/sessions/:id/pi-models` (RPC-wrapped) — the session's Pi catalog. */
+    suspend fun getSessionPiModels(sessionId: String): PiModelsResponse
+
     /** `GET /api/sessions/:id/cursor-models` (RPC-wrapped: check `success`). */
     suspend fun getSessionCursorModels(sessionId: String, machineId: String? = null): CursorModelsResponse
+
+    /**
+     * `GET /api/machines/:id/cursor-models` — secondary catalog merged into
+     * the session's own ([getSessionCursorModels]) to fill display names and
+     * extra CLI skus. Failure is tolerated (session catalog still renders).
+     */
+    suspend fun getMachineCursorModels(machineId: String): CursorModelsResponse
 
     /**
      * `GET /api/sessions/:id/slash-commands` (RPC-wrapped: check `success`) —

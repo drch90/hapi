@@ -77,7 +77,11 @@ export class AgentSessionBase<Mode> {
 
         this.queue.onBatchConsumed = opts.acknowledgeMessagesOnDequeue === false
             ? null
-            : (localIds) => this.client.emitMessagesConsumed(localIds);
+            // Same reason as `commitBatch`: an ordinary acknowledgement keeps
+            // its one-argument shape (#1717).
+            : (localIds, options) => (options?.maintenance
+                ? this.client.emitMessagesConsumed(localIds, { maintenance: true })
+                : this.client.emitMessagesConsumed(localIds));
 
         this.client.keepAlive(this.thinking, this.mode, this.getKeepAliveRuntime());
         this.keepAliveInterval = setInterval(() => {
@@ -111,14 +115,22 @@ export class AgentSessionBase<Mode> {
     };
 
     onSessionFound = (sessionId: string, extras?: Partial<Metadata>) => {
+        this.commitSessionId(sessionId, extras);
+    };
+
+    /** Shared accept path for flavor overrides that gate onSessionFound. */
+    protected commitSessionId(sessionId: string, extras?: Partial<Metadata>): void {
         this.sessionId = sessionId;
         this.client.updateMetadata((metadata) => this.applySessionIdToMetadata(metadata, sessionId, extras));
         logger.debug(`[${this.sessionLabel}] ${this.sessionIdLabel} session ID ${sessionId} added to metadata`);
+        this.notifySessionFoundListeners(sessionId);
+    }
 
+    protected notifySessionFoundListeners(sessionId: string): void {
         for (const callback of this.sessionFoundCallbacks) {
             callback(sessionId);
         }
-    };
+    }
 
     addSessionFoundCallback = (callback: (sessionId: string) => void): void => {
         this.sessionFoundCallbacks.push(callback);

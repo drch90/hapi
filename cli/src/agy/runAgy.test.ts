@@ -27,6 +27,12 @@ vi.mock('@/agent/runnerLifecycle', () => ({
 }))
 vi.mock('@/claude/registerKillSessionHandler', () => ({ registerKillSessionHandler: vi.fn() }))
 vi.mock('@/agent/localHandoff', () => ({ registerLocalHandoffHandler: vi.fn() }))
+vi.mock('@/claude/utils/startHappyServer', () => ({
+    startDisplayLinksLoopback: vi.fn(async () => ({
+        url: 'http://127.0.0.1:9/',
+        stop: vi.fn(),
+    })),
+}))
 
 import { runAgy } from './runAgy'
 
@@ -134,6 +140,29 @@ describe('runAgy model and effort config', () => {
         expect(mocks.loop).toHaveBeenCalledWith(expect.objectContaining({ model: undefined, effort: 'high' }))
     })
 
+    it.each([
+        [undefined, 'gemini-4-argon-medium', null],
+        ['high', 'gemini-4-argon', 'high'],
+    ])('adopts the model agy reports when none was requested (effort=%s)', async (effort, model, expectedEffort) => {
+        const instance = { setPermissionMode: vi.fn(), setModel: vi.fn(), setEffort: vi.fn(), pushKeepAlive: vi.fn() } as
+            Record<string, ReturnType<typeof vi.fn>> & { adoptReportedModel?: (modelId: string) => void }
+        mocks.loop.mockImplementation(async ({ messageQueue, onSessionReady }: {
+            messageQueue: MessageQueue2<AgyMode>
+            onSessionReady: (session: typeof instance) => void
+        }) => {
+            onSessionReady(instance)
+            instance.adoptReportedModel!('gemini-4-argon-medium')
+            expect(instance.setModel).toHaveBeenLastCalledWith(model)
+            expect(instance.pushKeepAlive).toHaveBeenCalledTimes(2)
+            mocks.onUserMessage.mock.calls[0]![0]({ content: { text: 'go' } }, 'first')
+            expect((await messageQueue.waitForMessagesAndGetAsString())?.mode)
+                .toMatchObject({ model, effort: expectedEffort })
+            instance.adoptReportedModel!('gemini-4-argon-max')
+            expect(instance.setModel).toHaveBeenLastCalledWith(model)
+        })
+        await runAgy({ effort: effort as 'high' | undefined, workingDirectory: '/tmp' })
+    })
+
     it('queues the first message with the permission mode the session was spawned with', async () => {
         mocks.loop.mockImplementation(async ({ messageQueue }: { messageQueue: MessageQueue2<AgyMode> }) => {
             const send = mocks.onUserMessage.mock.calls[0]![0]
@@ -232,6 +261,64 @@ describe('runAgy model and effort config', () => {
             expect((await messageQueue.waitForMessagesAndGetAsString())?.message).toBe('after')
         })
         await runAgy({ workingDirectory: '/tmp' })
+    })
+
+    it('delivers a bare /compact as its own isolated prompt between queued messages', async () => {
+        mocks.loop.mockImplementation(async ({ messageQueue }: { messageQueue: MessageQueue2<AgyMode> }) => {
+            const send = mocks.onUserMessage.mock.calls[0]![0]
+            send({ content: { text: 'first prompt' } }, 'm1')
+            send({ content: { text: '/compact' } }, 'm2')
+            send({ content: { text: 'later prompt' } }, 'm3')
+            send({ content: { text: '  /compact  ' } }, 'm4')
+
+            const first = await messageQueue.waitForMessagesAndGetAsString()
+            expect(first?.message).toBe('first prompt')
+            expect(first?.isolate).toBe(false)
+
+            const compact = await messageQueue.waitForMessagesAndGetAsString()
+            expect(compact?.message).toBe('/compact')
+            expect(compact?.isolate).toBe(true)
+
+            const later = await messageQueue.waitForMessagesAndGetAsString()
+            expect(later?.message).toBe('later prompt')
+            expect(later?.isolate).toBe(false)
+
+            const trimmed = await messageQueue.waitForMessagesAndGetAsString()
+            expect(trimmed?.message).toBe('  /compact  ')
+            expect(trimmed?.isolate).toBe(true)
+        })
+        await runAgy({ model: 'gemini-4-argon-medium', workingDirectory: '/tmp' })
+    })
+
+    it('keeps /compact with arguments, prose, or attachments an ordinary message', async () => {
+        mocks.loop.mockImplementation(async ({ messageQueue }: { messageQueue: MessageQueue2<AgyMode> }) => {
+            const send = mocks.onUserMessage.mock.calls[0]![0]
+            send({ content: { text: '/compact the notes' } }, 'm1')
+            expect(await messageQueue.waitForMessagesAndGetAsString()).toMatchObject({
+                message: '/compact the notes',
+                isolate: false,
+            })
+
+            send({ content: { text: 'explain /compact' } }, 'm2')
+            expect(await messageQueue.waitForMessagesAndGetAsString()).toMatchObject({
+                message: 'explain /compact',
+                isolate: false,
+            })
+
+            send({
+                content: {
+                    text: '/compact',
+                    attachments: [
+                        { id: '1', filename: 'notes.txt', mimeType: 'text/plain', size: 8, path: '/uploads/notes.txt' }
+                    ]
+                }
+            }, 'm3')
+            expect(await messageQueue.waitForMessagesAndGetAsString()).toMatchObject({
+                message: '@/uploads/notes.txt\n\n/compact',
+                isolate: false,
+            })
+        })
+        await runAgy({ model: 'gemini-4-argon-medium', workingDirectory: '/tmp' })
     })
 
     it('keeps @path refs in queued message text for stream-json/restore while carrying inline imageAttachments in mode', async () => {

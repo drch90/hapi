@@ -47,8 +47,10 @@ export type SocketServerDeps = {
     onBackgroundTasks?: (sessionId: string, tasks: BackgroundTask[]) => void
     onSessionActivity?: (sessionId: string, updatedAt: number) => void
     onAgentProgress?: (sessionId: string, at: number) => void
-    onSweepImmediateQueued?: (sessionId: string, now: number) => void
+    onSweepImmediateQueued?: (sessionId: string, now: number, holdUndelivered?: boolean) => void
     onMessagesConsumed?: (sessionId: string) => void
+    onPromptDelivered?: (sessionId: string, deliveredAt: number, steered: boolean) => void
+    onMaintenanceTurn?: (sessionId: string) => void
 }
 
 export function createSocketServer(deps: SocketServerDeps): {
@@ -138,7 +140,9 @@ export function createSocketServer(deps: SocketServerDeps): {
         onSessionActivity: deps.onSessionActivity,
         onAgentProgress: deps.onAgentProgress,
         onSweepImmediateQueued: deps.onSweepImmediateQueued,
-        onMessagesConsumed: deps.onMessagesConsumed
+        onMessagesConsumed: deps.onMessagesConsumed,
+        onPromptDelivered: deps.onPromptDelivered,
+        onMaintenanceTurn: deps.onMaintenanceTurn
     }))
 
     terminalNs.use(async (socket, next) => {

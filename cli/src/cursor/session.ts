@@ -1,3 +1,4 @@
+import { withNativeSessionId } from '@hapi/protocol';
 import { ApiClient, ApiSessionClient } from '@/lib';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { AgentSessionBase } from '@/agent/sessionBase';
@@ -56,8 +57,7 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
             sessionLabel: 'CursorSession',
             sessionIdLabel: 'Cursor',
             applySessionIdToMetadata: (metadata, sessionId, extras) => ({
-                ...metadata,
-                cursorSessionId: sessionId,
+                ...withNativeSessionId(metadata, 'cursor', sessionId),
                 ...extras
             }),
             permissionMode: opts.permissionMode
@@ -77,6 +77,11 @@ export class CursorSession extends AgentSessionBase<EnhancedMode> {
         this.permissionMode = mode;
         // Keep runCursor's enqueue source of truth in sync (CreatePlan accept, ACP mode sync).
         this.permissionModeChangedHandler?.(mode);
+    };
+
+    /** Operator mode change. The ACP launcher replaces this to reject when Cursor refuses the mode. */
+    applyPermissionMode = async (mode: PermissionMode): Promise<void> => {
+        this.setPermissionMode(mode);
     };
 
     setModel = (model: string | null | undefined): void => {

@@ -1,4 +1,5 @@
 import type { Database } from 'bun:sqlite'
+import { prepareCached } from './statementCache'
 
 export type UsageEventKind = 'delta' | 'cumulative'
 
@@ -223,6 +224,53 @@ export function getUsageEvents(db: Database, sessionIds: string[]): UsageEvent[]
     `).all(...sessionIds) as UsageEventRow[]
 
     return rows.map(toUsageEvent)
+}
+
+export function getUsageEventModel(db: Database, sessionId: string, sourceKey: string): string | null {
+    const row = prepareCached(db,
+        'SELECT model FROM usage_events WHERE session_id = ? AND source_key = ?'
+    ).get(sessionId, sourceKey) as { model: string | null } | undefined
+    return row?.model ?? null
+}
+
+export function* iterateCurrentUsageEvents(db: Database, namespace: string): IterableIterator<UsageEvent> {
+    // Resumed Antigravity rows may repeat one native request. Prefer the
+    // original native time and retain a known model from its chat projection.
+    // Rank in SQLite so the JS iterator never retains the complete history.
+    const statement = db.prepare(`
+        WITH current_events AS (
+            SELECT usage_events.*
+            FROM usage_events
+            JOIN sessions ON sessions.id = usage_events.session_id
+            JOIN usage_scan_state ON usage_scan_state.session_id = sessions.id
+            LEFT JOIN message_epochs ON message_epochs.session_id = sessions.id
+            WHERE sessions.namespace = ?
+                AND usage_scan_state.parser_version = ?
+                AND usage_scan_state.message_epoch = COALESCE(message_epochs.epoch, 0)
+        ), ranked AS (
+            SELECT *,
+                ROW_NUMBER() OVER (
+                    PARTITION BY agent, source_key,
+                        CASE WHEN agent = 'agy' AND source_key LIKE 'agy|%' THEN NULL ELSE session_id END
+                    ORDER BY (source_seq = 0) DESC, created_at, source_seq, session_id
+                ) AS preference,
+                FIRST_VALUE(model) OVER (
+                    PARTITION BY agent, source_key,
+                        CASE WHEN agent = 'agy' AND source_key LIKE 'agy|%' THEN NULL ELSE session_id END
+                    ORDER BY (model IS NULL), (source_seq = 0) DESC, created_at, source_seq, session_id
+                ) AS preferred_model
+            FROM current_events
+        )
+        SELECT * FROM ranked WHERE preference = 1
+        ORDER BY created_at ASC, source_seq ASC
+    `)
+    try {
+        for (const row of statement.iterate(namespace, USAGE_SCAN_PARSER_VERSION) as Iterable<UsageEventRow & { preferred_model: string | null }>) {
+            yield toUsageEvent({ ...row, model: row.model ?? row.preferred_model })
+        }
+    } finally {
+        statement.finalize()
+    }
 }
 
 export function getUsageScanStates(db: Database, sessionIds: string[]): Map<string, UsageScanState> {

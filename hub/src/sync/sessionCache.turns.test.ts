@@ -15,12 +15,35 @@ function setup() {
         null,
         'default'
     )
-    return { store, cache, session }
+    return { store, cache, session, events }
 }
 
 function turns(store: Store) {
     return store.turns.list('default', 0, Date.now() + 60_000)
 }
+
+it('sends active and thinking with every patch that carries a thinking revision (#2710)', () => {
+    const { store, cache, session, events } = setup()
+    try {
+        const now = Date.now()
+        cache.handleSessionAlive({ sid: session.id, time: now, thinking: false })
+        cache.markMessageQueued(session.id, now)
+        cache.handleSessionEnd({ sid: session.id, time: now })
+        cache.handleSessionAlive({ sid: session.id, time: now, thinking: true })
+        events.length = 0
+        cache.noteTurnPromptDelivered(session.id, now)
+        expect(events).toHaveLength(1)
+        cache.handleSessionAlive({ sid: session.id, time: now, thinking: false })
+        cache.markMessageQueued(session.id, now + 1)
+        cache.expireInactive(now + 10 * 60_000)
+
+        const patches = events.flatMap((event) => event.type === 'session-updated' ? [event.data as Record<string, unknown>] : [])
+            .filter((data) => data.thinkingRevision !== undefined)
+        expect(patches.map((data) => [data.active, data.thinking])).toEqual([[true, true], [true, false], [true, true], [false, false]])
+    } finally {
+        store.close()
+    }
+})
 
 describe('SessionCache turn recording', () => {
     it('ends a short native turn immediately even when guidance added queued-thinking grace during the turn', () => {
@@ -162,6 +185,35 @@ describe('SessionCache turn recording', () => {
             restarted.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: true })
             expect(turns(store)).toHaveLength(1)
             expect(turns(store)[0]).toMatchObject({ startedAt, endedAt: null })
+        } finally {
+            store.close()
+        }
+    })
+
+    it('preserves a stored footer when the agent resumes a turn a hub restart cut short (#1717 cold-review round 32)', () => {
+        // The old process set a footer before it died mid-turn. On restart,
+        // the fresh in-memory cache's `thinking` defaults to false, so the
+        // runner's first keepalive (still `thinking: true`, genuinely
+        // continuing the SAME interrupted turn) looks like an ordinary
+        // false-to-true rising edge — which `markSessionActive`'s own
+        // "a new turn invalidates the agent's last self-report" rule would
+        // otherwise clear. `recordTurn` already distinguishes a genuine
+        // resume from a new turn for its OWN bookkeeping; the clear must
+        // respect that same distinction instead of re-deriving it (and
+        // getting it wrong) from the bare `thinking` transition alone.
+        const { store, session } = setup()
+        try {
+            store.sessions.setSessionLastNotify(session.id, {
+                status: 'blocked', at: Date.now() - 60_000, note: 'needs creds'
+            }, 'default')
+            store.turns.open(session.id, 'default', Date.now() - 60_000, 'agent')
+
+            const restarted = restart(store)
+            restarted.handleSessionAlive({ sid: session.id, time: Date.now(), thinking: true })
+
+            expect(turns(store)).toHaveLength(1)
+            expect(turns(store)[0]).toMatchObject({ endedAt: null })
+            expect(restarted.getSession(session.id)?.lastNotify?.status).toBe('blocked')
         } finally {
             store.close()
         }

@@ -39,27 +39,32 @@ function readAppVersion(): string {
     return match[1]
 }
 
-function getVendorChunkName(id: string): string | undefined {
-    if (!id.includes('/node_modules/')) {
+function getManualChunkName(id: string): string | undefined {
+    const normalizedId = id.replace(/\\/g, '/')
+    if (normalizedId.includes('/src/lib/locales/')) {
+        return 'locales'
+    }
+
+    if (!normalizedId.includes('/node_modules/')) {
         return undefined
     }
 
-    const grammar = id.match(/\/node_modules\/@shikijs\/(?:langs|themes)\/dist\/([^/]+)\.mjs$/)
+    const grammar = normalizedId.match(/\/node_modules\/@shikijs\/(?:langs|themes)\/dist\/([^/]+)\.mjs$/)
     if (grammar) return `shiki-${grammar[1]}`
 
-    if (id.includes('/node_modules/@xterm/')) {
+    if (normalizedId.includes('/node_modules/@xterm/')) {
         return 'vendor-terminal'
     }
 
     if (
-        id.includes('/node_modules/@assistant-ui/')
-        || id.includes('/node_modules/remark-gfm/')
-        || id.includes('/node_modules/hast-util-to-jsx-runtime/')
+        normalizedId.includes('/node_modules/@assistant-ui/')
+        || normalizedId.includes('/node_modules/remark-gfm/')
+        || normalizedId.includes('/node_modules/hast-util-to-jsx-runtime/')
     ) {
         return 'vendor-assistant'
     }
 
-    if (id.includes('/node_modules/@elevenlabs/react/')) {
+    if (normalizedId.includes('/node_modules/@elevenlabs/react/')) {
         return 'vendor-voice'
     }
 
@@ -231,7 +236,8 @@ export default defineConfig({
                 // installations instead of surviving worker updates forever.
                 dontCacheBustURLsMatching: /^assets\/(?!fonts\/)/,
                 // Optional syntax grammars are cached after use, not during PWA installation.
-                globIgnores: ['**/shiki-*.js'],
+                // The worker reads grammar URLs from the manifest for migration.
+                // It filters them out before registering the installation precache.
                 // The SPA entry contains the complete multi-agent control surface.
                 // Keep it available offline after adding Pi history import instead
                 // of silently dropping the entry chunk from the PWA precache.
@@ -272,7 +278,7 @@ export default defineConfig({
         rollupOptions: {
             output: {
                 manualChunks(id) {
-                    return getVendorChunkName(id)
+                    return getManualChunkName(id)
                 }
             }
         }

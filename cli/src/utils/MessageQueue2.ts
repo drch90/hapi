@@ -63,7 +63,10 @@ export class MessageQueue2<T> {
     private waiter: ((hasMessages: boolean) => void) | null = null;
     private closed = false;
     private onMessageHandler: ((message: string, mode: T) => void) | null = null;
-    onBatchConsumed: ((localIds: string[]) => void) | null = null;
+    /** #1717: `maintenance` marks a batch that consumed a command rather than
+     *  delivering a prompt to the agent, so the hub does not read it as an
+     *  answer to a blocked report. */
+    onBatchConsumed: ((localIds: string[], options?: { maintenance?: boolean }) => void) | null = null;
     /** Optional synchronous admission, before removing or acknowledging a batch. */
     beforeDequeue: (() => void) | null = null;
     modeHasher: (mode: T) => string;
@@ -207,52 +210,6 @@ export class MessageQueue2<T> {
         }
 
         logger.debug(`[MessageQueue2] pushIsolated() completed. Queue size: ${this.queue.length}`);
-    }
-
-    /**
-     * Push a message that must be processed in complete isolation.
-     * Clears any pending messages and ensures this message is never batched with others.
-     * Used for special commands that require dedicated processing.
-     */
-    pushIsolateAndClear(message: string, mode: T, localId?: string): void {
-        if (this.closed) {
-            throw new Error('Cannot push to closed queue');
-        }
-
-        const modeHash = this.modeHasher(mode);
-        logger.debug(`[MessageQueue2] pushIsolateAndClear() called with mode hash: ${modeHash} - clearing ${this.queue.length} pending messages`);
-
-        // Clear any pending messages to ensure this message is processed in complete isolation
-        this.queue = [];
-        // Reservations live outside this.queue; a steer awaiting an explicit
-        // rejection must not restore a prompt the clear command discarded.
-        this.cancelReservations();
-
-        const item = {
-            message,
-            mode,
-            modeHash,
-            localId,
-            isolate: true,
-            enqueueOrder: this.nextEnqueueOrder++
-        };
-        Object.defineProperty(item, 'enqueueOrder', { value: item.enqueueOrder, enumerable: false, writable: true });
-        this.queue.push(item);
-
-        // Trigger message handler if set
-        if (this.onMessageHandler) {
-            this.onMessageHandler(message, mode);
-        }
-
-        // Notify waiter if any
-        if (this.waiter) {
-            logger.debug(`[MessageQueue2] Notifying waiter for isolated message`);
-            const waiter = this.waiter;
-            this.waiter = null;
-            waiter(true);
-        }
-
-        logger.debug(`[MessageQueue2] pushIsolateAndClear() completed. Queue size: ${this.queue.length}`);
     }
 
     /**
@@ -732,11 +689,18 @@ export class MessageQueue2<T> {
     }
 
     /** Clear in-flight marks for a deferred batch and emit its hub ACK. */
-    commitBatch(batch: Pick<CollectedQueueBatch<T>, 'items'>): void {
+    commitBatch(
+        batch: Pick<CollectedQueueBatch<T>, 'items'>,
+        options?: { maintenance?: boolean }
+    ): void {
         const consumedLocalIds = this.clearInFlightBatch(batch);
-        if (consumedLocalIds.length > 0) {
-            this.onBatchConsumed?.(consumedLocalIds);
-        }
+        if (consumedLocalIds.length === 0) return;
+        // One argument for an ordinary commit. Passing an explicit `undefined`
+        // changed the observed call shape and broke exact-call assertions
+        // across Copilot, Cursor and Grok — the disposition is only ever
+        // supplied for a maintenance acknowledgement (#1717).
+        if (options) this.onBatchConsumed?.(consumedLocalIds, options);
+        else this.onBatchConsumed?.(consumedLocalIds);
     }
 
     /** Clear in-flight marks for a deferred batch that is dropped without ACK. */

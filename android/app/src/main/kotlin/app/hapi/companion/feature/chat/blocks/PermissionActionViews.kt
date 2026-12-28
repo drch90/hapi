@@ -86,10 +86,13 @@ fun PendingPermissionFooter(
 
 /** `PermissionFooter.isCodexSession` twin (UI button-set selection). */
 private fun isCodexUx(flavor: String?, toolName: String): Boolean =
-    Flavors.isCodexFamily(flavor) || flavor == "cursor" ||
-        toolName.startsWith("Codex") || toolName.startsWith("Gemini") ||
-        toolName.startsWith("OpenCode") || toolName.startsWith("Copilot") ||
-        toolName.startsWith("Cursor")
+    // A Cursor plan proposal is a one-shot Allow/Deny.
+    toolName != "CursorCreatePlan" && (
+        Flavors.isCodexFamily(flavor) || flavor == "cursor" ||
+            toolName.startsWith("Codex") || toolName.startsWith("Gemini") ||
+            toolName.startsWith("OpenCode") || toolName.startsWith("Copilot") ||
+            toolName.startsWith("Cursor")
+        )
 
 private val FILE_EDIT_TOOLS = setOf("Edit", "MultiEdit", "Write")
 private val EDIT_TOOLS = FILE_EDIT_TOOLS + "NotebookEdit"

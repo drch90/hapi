@@ -13,6 +13,7 @@ import { registerLocalHandoffHandler } from '@/agent/localHandoff';
 import { createModeChangeHandler, createRunnerLifecycle, setControlledByUser } from '@/agent/runnerLifecycle';
 import { registerSessionConfigRpc } from '@/agent/sessionConfigRpc';
 import { startOpencodeHookServer } from './utils/startOpencodeHookServer';
+import { startDisplayLinksLoopback } from '@/claude/utils/startHappyServer';
 import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
 import { getInvokedCwd } from '@/utils/invokedCwd';
 import { listSlashCommands } from '@/modules/common/slashCommands';
@@ -100,6 +101,11 @@ export async function runOpencode(opts: {
 
     setControlledByUser(session, startingMode);
 
+    // Session-scoped shell endpoint (survives local↔remote launcher handoffs).
+    // MCP bridges stay launcher-scoped; shell dials hapiDisplayLinksUrl when
+    // the live hapiMcpUrl bridge is gone.
+    const displayLinksLoopback = await startDisplayLinksLoopback(session);
+
     const messageQueue = new MessageQueue2<OpencodeMode>((mode) => hashObject({
         permissionMode: mode.permissionMode,
         // Distinguish "explicit reset" (null) from "no change" (undefined) so
@@ -136,6 +142,7 @@ export async function runOpencode(opts: {
     // throughout it.
     let compactSupported = false;
     let clearRequested = false;
+    const acpExit = new AbortController();
     let clearReplacementSessionId: string | null = null;
     // Once a runner-backed /clear is accepted, hold later payloads until the
     // transition commits or the queued clear is cancelled. The hub redirects
@@ -419,6 +426,8 @@ export async function runOpencode(opts: {
                     // sibling prompt, but must still occupy its real FIFO
                     // position relative to prompts already queued ahead of
                     // it.
+                    // Retry probes cancellation before redelivery. Only a later cancel applies to this attempt.
+                    if (localId) cancelledDequeuedLocalIds.delete(localId);
                     messageQueue.pushIsolated('', { ...buildMode(), operation: 'compact' }, localId);
                     return;
                 }
@@ -622,8 +631,10 @@ export async function runOpencode(opts: {
                     compactTeardownInProgress = true;
                 }
             },
+            onAcpExit: () => acpExit.abort(),
             onClearRequested: async () => {
                 clearReplacementSessionId = await withRetry(() => api.reserveOpenCodeClearSession(session.sessionId), {
+                    signal: acpExit.signal,
                     minDelay: 500, maxDelay: 30_000, shouldRetry: isRetryableConnectionError
                 });
             },
@@ -637,6 +648,8 @@ export async function runOpencode(opts: {
             onClearCleanupFailed: async () => {
                 if (!clearReplacementSessionId) throw new Error('OpenCode clear cleanup failed without a reservation')
                 await withRetry(() => api.abortOpenCodeClearSession(session.sessionId, clearReplacementSessionId!), {
+                    // After exit, try once with the REST timeout and let the Hub reconcile on failure.
+                    ...(acpExit.signal.aborted ? { maxAttempts: 1 } : { signal: acpExit.signal }),
                     minDelay: 500, maxDelay: 30_000, shouldRetry: isRetryableConnectionError
                 });
             },
@@ -647,6 +660,7 @@ export async function runOpencode(opts: {
         lifecycle.markCrash(error);
         logger.debug('[opencode] Loop error:', error);
     } finally {
+        displayLinksLoopback?.stop();
         const localFailure = sessionWrapperRef.current?.localLaunchFailure;
         if (clearRequested) {
             lifecycle.setArchiveReason('Cleared by /clear');

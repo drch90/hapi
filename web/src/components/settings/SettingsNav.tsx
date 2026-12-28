@@ -1,5 +1,6 @@
 import { useNavigate } from '@tanstack/react-router'
 import { useTranslation } from '@/lib/use-translation'
+import { localeLabels } from '@/lib/locale-options'
 import { useAppearance } from '@/hooks/useTheme'
 import { useFontScale } from '@/hooks/useFontScale'
 import { useComposerEnterBehavior } from '@/hooks/useComposerEnterBehavior'
@@ -7,7 +8,7 @@ import { useAppContext } from '@/lib/app-context'
 import { settingsCategories } from '@/routes/settings/categories'
 import { ChevronRightIcon } from './SettingsPrimitives'
 
-const OWNER_ONLY_CATEGORIES = new Set(['storage', 'usage'])
+const OWNER_ONLY_CATEGORIES = new Set(['storage', 'usage', 'github'])
 
 export function getNamespaceFromToken(token: string): string | null {
     try {
@@ -30,10 +31,11 @@ export function SettingsNav(props: { activeId?: string; mobile?: boolean }) {
     const { composerEnterBehavior } = useComposerEnterBehavior()
 
     const summaries: Record<string, string> = {
-        general: locale === 'zh-CN' ? '简体中文' : locale === 'ru' ? 'Русский' : locale === 'ja' ? '日本語' : 'English',
+        general: localeLabels[locale],
         display: `${t(`settings.display.appearance.${appearance}`)} · ${Math.round(fontScale * 100)}%`,
         chat: t(`settings.chat.enterBehavior.${composerEnterBehavior}`),
         voice: t('settings.hub.voice.summary'),
+        github: t('settings.hub.github.summary'),
         machines: t('settings.hub.machines.summary'),
         storage: t('settings.storage.summary'),
         usage: t('settings.usage.summary'),

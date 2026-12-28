@@ -286,8 +286,8 @@ describe('SyncEngine.steerQueuedMessage', () => {
         const { store, engine } = createEngine()
         try {
             const session = engine.getOrCreateSession(
-                'steer-grok',
-                { path: '/tmp/project', host: 'localhost', flavor: 'grok' },
+                'steer-gemini',
+                { path: '/tmp/project', host: 'localhost', flavor: 'gemini' },
                 { requests: {}, completedRequests: {} },
                 'default'
             )
@@ -297,7 +297,7 @@ describe('SyncEngine.steerQueuedMessage', () => {
 
             expect(result).toEqual({
                 status: 'failed',
-                error: 'Steering is only supported for Antigravity, Claude, Pi, Codex, Cursor ACP, and OpenCode sessions',
+                error: 'Steering is only supported for Antigravity, Claude, Pi, Codex, Cursor ACP, Grok Build, and OpenCode sessions',
                 localId: null
             })
         } finally {

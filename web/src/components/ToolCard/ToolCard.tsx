@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from 
 import { PermissionFooter, permissionFooterContent } from '@/components/ToolCard/PermissionFooter'
 import { CodexPlanFooter } from '@/components/ToolCard/CodexPlanFooter'
 import { AskUserQuestionFooter } from '@/components/ToolCard/AskUserQuestionFooter'
+import { applyCodexQuestionSubmission, getCodexQuestionSubmission, isHiddenCodexQuestionSubmission, useCodexQuestionSubmission } from '@/components/ToolCard/CodexQuestionSubmission'
 import { RequestUserInputFooter } from '@/components/ToolCard/RequestUserInputFooter'
 import { isAskUserQuestionToolName } from '@/components/ToolCard/askUserQuestion'
 import { isRequestUserInputToolName } from '@/components/ToolCard/requestUserInput'
@@ -20,6 +21,7 @@ import { formatTaskChildLabel, TaskStateIcon } from '@/components/ToolCard/helpe
 import { toolDurationMs } from '@/components/ToolCard/toolDuration'
 import { formatDuration, formatMessageTimestampTitle } from '@/chat/presentation'
 import { getToolGroupActionKind, isTerminalToolBlock } from '@/chat/toolGroups'
+import { backgroundExitCode } from '@/chat/backgroundWork'
 import type { TerminalToolDisplayMode } from '@/hooks/useToolCardDisplayMode'
 import { usePointerFocusRing } from '@/hooks/usePointerFocusRing'
 import { getInputStringAny, truncate } from '@/lib/toolInputUtils'
@@ -103,9 +105,11 @@ export function ToolTimingSummary(props: {
     startedAt: number | null
     completedAt: number | null
     durationMs: number | null
+    exitCode?: number | null
 }) {
     const { t } = useTranslation()
-    if (props.durationMs == null) return null
+    const exitCode = props.exitCode ?? null
+    if (props.durationMs == null && exitCode === null) return null
 
     // Collapsed headers carry only the duration — a wall-clock start and
     // finish read like progress-report noise next to the tool name. They stay
@@ -114,12 +118,14 @@ export function ToolTimingSummary(props: {
     const tooltip = [
         props.startedAt != null ? `${t('tool.startedAt')} ${formatCompactToolTimestamp(props.startedAt)}` : null,
         props.completedAt != null ? `${t('tool.completedAt')} ${formatCompactToolTimestamp(props.completedAt)}` : null,
-        `${t('tool.duration')} ${formatDuration(props.durationMs)}`,
+        props.durationMs != null ? `${t('tool.duration')} ${formatDuration(props.durationMs)}` : null,
+        exitCode !== null ? `${t('tool.exitCode')} ${exitCode}` : null,
     ].filter((item): item is string => item !== null).join(' · ')
 
     return (
         <span className="text-xs text-[var(--app-hint)]" title={tooltip}>
-            {formatDuration(props.durationMs)}
+            {props.durationMs != null ? formatDuration(props.durationMs) : null}
+            {exitCode !== null ? `${props.durationMs != null ? ' · ' : ''}${t('tool.exitCode')} ${exitCode}` : null}
         </span>
     )
 }
@@ -156,7 +162,7 @@ function ToolCardTimingSummary(props: { tool: ChatToolCall }) {
         return <ToolTimingSummary startedAt={askedAt} completedAt={null} durationMs={Math.max(0, now - askedAt)} />
     }
 
-    return <ToolTimingSummary {...getToolTimingDetails(tool, now)} />
+    return <ToolTimingSummary {...getToolTimingDetails(tool, now)} exitCode={backgroundExitCode(tool.background)} />
 }
 
 function ToolTimingDetails(props: { block: ToolCallBlock }) {
@@ -173,10 +179,12 @@ function ToolTimingDetails(props: { block: ToolCallBlock }) {
     }, [active, tool.startedAt, tool.createdAt])
 
     const { startedAt, completedAt, durationMs } = getToolTimingDetails(tool, now)
+    const exitCode = backgroundExitCode(tool.background)
     const rows = [
         startedAt != null ? [t('tool.startedAt'), formatMessageTimestampTitle(new Date(startedAt))] : null,
         !active && completedAt != null ? [t('tool.completedAt'), formatMessageTimestampTitle(new Date(completedAt))] : null,
         durationMs != null ? [t('tool.duration'), formatDuration(durationMs)] : null,
+        exitCode !== null ? [t('tool.exitCode'), String(exitCode)] : null,
     ].filter((row): row is string[] => row !== null)
 
     if (rows.length === 0) return null
@@ -336,7 +344,17 @@ function renderToolInput(block: ToolCallBlock, surface: 'inline' | 'dialog' = 'i
     return <CodeBlock code={safeStringify(input)} language="json" title="Input" collapseLongContent={collapseLongContent} {...codeBlockSurfaceProps} />
 }
 
-export function ToolStatusIcon(props: { state: ToolCallBlock['tool']['state'] }) {
+type ToolHeaderState = ToolCallBlock['tool']['state'] | 'closed'
+
+export function ToolStatusIcon(props: { state: ToolHeaderState }) {
+    if (props.state === 'closed') {
+        return (
+            <svg aria-hidden="true" className="h-3 w-3" viewBox="0 0 16 16" fill="none">
+                <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.5" />
+                <line x1="4" y1="12" x2="12" y2="4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            </svg>
+        )
+    }
     if (props.state === 'completed') {
         return (
             <svg className="h-3 w-3" viewBox="0 0 16 16" fill="none">
@@ -369,7 +387,7 @@ export function ToolStatusIcon(props: { state: ToolCallBlock['tool']['state'] })
     )
 }
 
-export function toolStatusColorClass(state: ToolCallBlock['tool']['state']): string {
+export function toolStatusColorClass(state: ToolHeaderState): string {
     if (state === 'completed') return 'text-emerald-600'
     if (state === 'error') return 'text-red-600'
     if (state === 'pending') return 'text-amber-600'
@@ -407,6 +425,7 @@ type ToolCardProps = {
 export function ToolDetailDialogContent(props: {
     block: ToolCallBlock
     metadata: SessionMetadataSummary | null
+    closedByReceipt?: boolean
 }) {
     const { t } = useTranslation()
     const toolName = props.block.tool.name
@@ -433,7 +452,7 @@ export function ToolDetailDialogContent(props: {
                 )}
             </div>
             <TraceSection block={props.block} metadata={props.metadata} />
-            {!isQuestionToolWithAnswers ? (
+            {!isQuestionToolWithAnswers && !props.closedByReceipt ? (
                 <div>
                     <div className="mb-1 text-xs font-medium text-[var(--app-hint)]">{t('tool.result')}</div>
                     <ResultToolView block={props.block} metadata={props.metadata} surface="dialog" />
@@ -443,7 +462,7 @@ export function ToolDetailDialogContent(props: {
     )
 }
 
-function ToolCardInner(props: ToolCardProps) {
+function ToolCardInner(props: ToolCardProps & { closedByReceipt: boolean }) {
     const { t } = useTranslation()
     const [detailsOpen, setDetailsOpen] = useState(false)
     const presentation = useMemo(() => getToolPresentation({
@@ -476,13 +495,14 @@ function ToolCardInner(props: ToolCardProps) {
     const isCodexAgentCard = toolName === 'CodexAgent'
     const isTerminalTool = isTerminalToolBlock(props.block)
     const useCompactTerminalCard = shouldUseCompactTerminalToolCard(toolName, props.terminalToolDisplayMode, isTerminalTool)
-    const showInline = shouldShowInlineToolCardBody(toolName, presentation.minimal, props.terminalToolDisplayMode, isTerminalTool)
+    const permission = props.block.tool.permission
+    const isRequestUserInput = isRequestUserInputToolName(toolName)
+    const showInline = (isRequestUserInput && permission?.answerSubmitted === true)
+        || shouldShowInlineToolCardBody(toolName, presentation.minimal, props.terminalToolDisplayMode, isTerminalTool)
     const CompactToolView = showInline ? getToolViewComponent(toolName, props.block.tool) : null
     const compactViewOwnsInteractions = toolName === 'CodexDiff'
     const ResultToolView = getToolResultViewComponent(toolName, props.block)
-    const permission = props.block.tool.permission
     const isAskUserQuestion = isAskUserQuestionToolName(toolName)
-    const isRequestUserInput = isRequestUserInputToolName(toolName)
     const isQuestionTool = isAskUserQuestion || isRequestUserInput
     const showsPermissionFooter = permissionFooterContent(permission, toolName, props.block.tool.input) !== null
     const hasBody = showInline || taskSummary !== null || showsPermissionFooter
@@ -491,7 +511,11 @@ function ToolCardInner(props: ToolCardProps) {
     const inlineBodySpacing = props.block.tool.state === 'pending'
         ? 'mt-3'
         : (subtitle ? 'mt-1' : 'mt-0')
-    const stateColor = toolStatusColorClass(props.block.tool.state)
+    const toolState = props.block.tool.state
+    const headerState = props.closedByReceipt && (toolState === 'pending' || toolState === 'running')
+        ? 'closed'
+        : permission?.answerSubmitted && toolState === 'pending' ? 'running' : toolState
+    const stateColor = toolStatusColorClass(headerState)
     const { suppressFocusRing, onTriggerPointerDown, onTriggerKeyDown, onTriggerBlur } = usePointerFocusRing()
     const inlineDetailInvokerRef = useRef<HTMLElement | null>(null)
     const openDetails = () => setDetailsOpen(true)
@@ -548,7 +572,7 @@ function ToolCardInner(props: ToolCardProps) {
                     </span>
                 ) : null}
                 <span className={stateColor}>
-                    <ToolStatusIcon state={props.block.tool.state} />
+                    <ToolStatusIcon state={headerState} />
                 </span>
                 <span className="text-[var(--app-hint)]">
                     <DetailsIcon />
@@ -590,7 +614,11 @@ function ToolCardInner(props: ToolCardProps) {
                         <DialogHeader className="text-left">
                             <DialogTitle>{toolTitle}</DialogTitle>
                         </DialogHeader>
-                        <ToolDetailDialogContent block={props.block} metadata={props.metadata} />
+                        <ToolDetailDialogContent
+                            block={props.block}
+                            metadata={props.metadata}
+                            closedByReceipt={props.closedByReceipt}
+                        />
                     </DialogContent>
                 </Dialog>
             </CardHeader>
@@ -682,4 +710,12 @@ function ToolCardInner(props: ToolCardProps) {
     )
 }
 
-export const ToolCard = memo(ToolCardInner)
+export const ToolCard = memo(function ToolCard(props: ToolCardProps) {
+    const { submissions } = useCodexQuestionSubmission(props.sessionId)
+    const tool = props.block.tool
+    const submission = tool.permission && getCodexQuestionSubmission(submissions, tool.permission.id, tool.permission.instanceId)
+    const displayedTool = submission ? applyCodexQuestionSubmission(tool, submission) : tool
+    const block = displayedTool === tool ? props.block : { ...props.block, tool: displayedTool }
+    const closedByReceipt = displayedTool !== tool && isHiddenCodexQuestionSubmission(submission?.status)
+    return <ToolCardInner {...props} block={block} closedByReceipt={closedByReceipt} />
+})

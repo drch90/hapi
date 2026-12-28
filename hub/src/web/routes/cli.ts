@@ -9,9 +9,11 @@ import {
     PROTOCOL_VERSION,
     SetExternalRefsRequestSchema,
     UpsertExternalRefRequestSchema,
-    upsertGithubPrIntoExternalRefs
+    upsertGithubPrIntoExternalRefs,
+    withoutArchivedLifecycleFields,
 } from '@hapi/protocol'
 import { getConfiguration, type ConfigSource } from '../../configuration'
+import { readAgentTitlePolicy } from '../../config/agentTitlePolicy'
 import { readAutoBridgeTransientModelErrorsEnabled } from '../../config/autoBridgeTransientModelErrors'
 import { readSessionSummaryContractEnabled } from '../../config/sessionSummaryContract'
 import { stripExternalRefsWhenAwarenessDisabled, externalRefsInMetadataValid } from '../../sync/externalRefsPolicy'
@@ -20,6 +22,7 @@ import { mapExternalRefRouteError } from '../../sync/externalRefErrors'
 import { constantTimeEquals } from '../../utils/crypto'
 import { parseAccessToken } from '../../utils/accessToken'
 import { acceptsGzip } from '../sseCompression'
+import { readOptionalJsonBody } from './guards'
 import type { Machine, Session, SyncEngine } from '../../sync/syncEngine'
 import { SessionIdentityConflictError, SessionNotAdoptableError } from '../../store/sessions'
 
@@ -154,14 +157,23 @@ export function createCliRoutes(
         }
 
         try {
-            const metadata = stripExternalRefsWhenAwarenessDisabled(
+            let metadata = stripExternalRefsWhenAwarenessDisabled(
                 parsed.data.metadata,
                 readConfiguration().githubPrAwareness
             )
             // The hub alone decides group membership (machine spawn). Dropping
             // the key lets the store carry the stub's own value forward.
-            if (metadata && typeof metadata === 'object') {
-                delete (metadata as Record<string, unknown>).groupLeaderId
+            // #2839: strip forged archived on *create* only when the incoming
+            // state is archived. Ordinary `running` (+ since) must pass through
+            // so idle transitions still work. Adopt keeps lifecycle metadata
+            // intact for the store's transactional stripIncoming against the stub.
+            if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+                const record = { ...(metadata as Record<string, unknown>) }
+                delete record.groupLeaderId
+                const isAdopt = parsed.data.adopt === true && Boolean(parsed.data.id)
+                metadata = !isAdopt && record.lifecycleState === 'archived'
+                    ? withoutArchivedLifecycleFields(record)
+                    : record
             }
             if (!externalRefsInMetadataValid(metadata)) {
                 return c.json({ error: 'Invalid metadata.externalRefs' }, 400)
@@ -196,7 +208,8 @@ export function createCliRoutes(
             const autoBridgeTransientModelErrors = namespace === 'default'
                 ? await readAutoBridgeTransientModelErrorsEnabled(dataDir)
                 : false
-            return c.json({ session, sessionSummaryContract, autoBridgeTransientModelErrors })
+            const agentTitlePolicy = await readAgentTitlePolicy(dataDir)
+            return c.json({ session, sessionSummaryContract, autoBridgeTransientModelErrors, agentTitlePolicy })
         } catch (error) {
             if (error instanceof SessionIdentityConflictError) {
                 return c.json({ error: error.message }, 409)
@@ -400,10 +413,12 @@ app.post('/sessions/:id/prepare-local-resume', async (c) => {
         const autoBridgeTransientModelErrors = namespace === 'default'
             ? await readAutoBridgeTransientModelErrorsEnabled(dataDir)
             : false
+        const agentTitlePolicy = await readAgentTitlePolicy(dataDir)
         return c.json({
             session: resolved.session,
             sessionSummaryContract,
-            autoBridgeTransientModelErrors
+            autoBridgeTransientModelErrors,
+            agentTitlePolicy
         })
     })
 
@@ -593,20 +608,10 @@ app.post('/sessions/:id/prepare-local-resume', async (c) => {
         if (!resolved.ok) {
             return c.json({ error: resolved.error }, resolved.status)
         }
-        // Codex #34 P2 (round 13): mirror the sessions.ts route hardening —
-        // distinguish "no body" from "malformed JSON". A silent fallback to
-        // {} would run the migration with destructive defaults even when
-        // the operator's intended body was mangled in transit.
-        const rawBody = await c.req.text()
-        let body: unknown = {}
-        if (rawBody.trim().length > 0) {
-            try {
-                body = JSON.parse(rawBody)
-            } catch {
-                return c.json({ error: 'Invalid JSON body' }, 400)
-            }
-        }
-        const parsed = CursorMigrateToAcpRequestSchema.safeParse(body ?? {})
+        // Defaults remove the legacy store, so they must only apply when no body was sent.
+        const body = await readOptionalJsonBody(c)
+        if (body instanceof Response) return body
+        const parsed = CursorMigrateToAcpRequestSchema.safeParse(body.value ?? {})
         if (!parsed.success) {
             return c.json({ error: 'Invalid body', issues: parsed.error.issues }, 400)
         }

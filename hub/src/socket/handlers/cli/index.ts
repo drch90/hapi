@@ -52,8 +52,10 @@ export type CliHandlersDeps = {
     onBackgroundTasks?: (sessionId: string, tasks: BackgroundTask[]) => void
     onSessionActivity?: (sessionId: string, updatedAt: number) => void
     onAgentProgress?: (sessionId: string, at: number) => void
-    onSweepImmediateQueued?: (sessionId: string, now: number) => void
+    onSweepImmediateQueued?: (sessionId: string, now: number, holdUndelivered?: boolean) => void
     onMessagesConsumed?: (sessionId: string) => void
+    onPromptDelivered?: (sessionId: string, deliveredAt: number, steered: boolean) => void
+    onMaintenanceTurn?: (sessionId: string) => void
 }
 
 // resolveSessionAccess runs on EVERY cli socket event (message stream deltas,
@@ -85,7 +87,7 @@ const SESSION_ACCESS_CACHE_TTL_MS = 1_000
 const SESSION_ACCESS_CACHE_MAX_SESSIONS = 64
 
 export function registerCliHandlers(socket: CliSocketWithData, deps: CliHandlersDeps): void {
-    const { io, store, rpcRegistry, terminalRegistry, onSessionAlive, onSessionReady, onSessionEnd, onMachineAlive, onSessionChildExited, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed } = deps
+    const { io, store, rpcRegistry, terminalRegistry, onSessionAlive, onSessionReady, onSessionEnd, onMachineAlive, onSessionChildExited, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed, onPromptDelivered, onMaintenanceTurn } = deps
     const terminalNamespace = io.of('/terminal')
     const namespace = typeof socket.data.namespace === 'string' ? socket.data.namespace : null
 
@@ -170,7 +172,7 @@ export function registerCliHandlers(socket: CliSocketWithData, deps: CliHandlers
         socket.emit('error', { message, code: reason, scope, id })
     }
 
-    registerRpcHandlers(socket, rpcRegistry)
+    registerRpcHandlers(socket, { rpcRegistry, sessionId, machineId, resolveSessionAccess, resolveMachineAccess })
     registerSessionHandlers(socket, {
         store,
         resolveSessionAccess,
@@ -183,7 +185,9 @@ export function registerCliHandlers(socket: CliSocketWithData, deps: CliHandlers
         onSessionActivity,
         onAgentProgress,
         onSweepImmediateQueued,
-        onMessagesConsumed
+        onMessagesConsumed,
+        onPromptDelivered,
+        onMaintenanceTurn
     })
     registerMachineHandlers(socket, {
         store,

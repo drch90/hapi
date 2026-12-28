@@ -6,6 +6,7 @@ import type { AgentState, BackgroundTask, CodexCollaborationMode, Metadata, Perm
 import { getToolCallId, isRedundantGoalStatusEventContent } from '@hapi/protocol/messages'
 import type { Store, StoredSession } from '../../../store'
 import type { SyncEvent } from '../../../sync/syncEngine'
+import { forgetSteerSentAt, takeSteerSentAt } from '../../../sync/steerSentAt'
 import { extractTodoWriteTodosFromMessageContent } from '../../../sync/todos'
 import { extractTeamStateFromMessageContent, applyTeamStateDelta } from '../../../sync/teams'
 import { extractBackgroundTasks } from '../../../sync/backgroundTasks'
@@ -44,6 +45,7 @@ type SessionAlivePayload = {
 }
 
 type SessionEndPayload = {
+    holdUndelivered?: boolean
     sid: string
     time: number
     reason?: SessionEndReason
@@ -131,14 +133,18 @@ export type SessionHandlersDeps = {
     /** tiann/hapi#1820: any message is agent progress, either direction. */
     onAgentProgress?: (sessionId: string, at: number) => void
     /** Delegates session-end immediate-queue sweep to the MessageService layer. */
-    onSweepImmediateQueued?: (sessionId: string, now: number) => void
+    onSweepImmediateQueued?: (sessionId: string, now: number, holdUndelivered?: boolean) => void
     /** Drops the queued-thinking grace so synchronous CLI handlers (e.g. slash
      *  commands) don't leave the spinner stuck for the full grace window. */
     onMessagesConsumed?: (sessionId: string) => void
+    /** Fired on CONFIRMED prompt consumption (#1717). */
+    onPromptDelivered?: (sessionId: string, deliveredAt: number, steered: boolean) => void
+    /** #1717: the next turn is maintenance, so it must not clear the footer. */
+    onMaintenanceTurn?: (sessionId: string) => void
 }
 
 export function registerSessionHandlers(socket: CliSocketWithData, deps: SessionHandlersDeps): void {
-    const { store, resolveSessionAccess, emitAccessError, onSessionAlive, onSessionReady, onSessionEnd, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed } = deps
+    const { store, resolveSessionAccess, emitAccessError, onSessionAlive, onSessionReady, onSessionEnd, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed, onPromptDelivered, onMaintenanceTurn } = deps
 
     socket.on('native-queue-message', data => {
         const parsed = z.object({ sid: z.string(), localId: z.string().min(1), text: z.string().nullable() }).safeParse(data)
@@ -321,6 +327,10 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                 localId: msg.localId,
                 content: msg.content,
                 createdAt: msg.createdAt,
+                // Hub arrival must survive the hop into ingestion: without it
+                // the footer falls back to the runner's clock and a slow-clock
+                // agent's genuine blocker is rejected (#1717).
+                receivedAt: msg.receivedAt,
                 invokedAt: msg.invokedAt,
                 ...(msg.contentRevision ? { contentRevision: msg.contentRevision } : {})
             }
@@ -449,7 +459,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                     t: 'update-session' as const,
                     sid,
                     metadata: null,
-                    agentState: { version: result.version, value: agentState }
+                    agentState: { version: result.version, value: result.value }
                 }
             }
             socket.to(`session:${sid}`).emit('update', update)
@@ -457,7 +467,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                 type: 'session-updated',
                 sessionId: sid,
                 data: {
-                    agentState: { version: result.version, value: agentState as AgentState | null },
+                    agentState: { version: result.version, value: result.value as AgentState | null },
                     updatedAt: stored?.updatedAt ?? Date.now()
                 }
             })
@@ -490,7 +500,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         onSessionReady?.(data)
     })
 
-    socket.on('messages-consumed', (data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean }) => {
+    socket.on('messages-consumed', (data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean; maintenance?: boolean }) => {
         if (!data || typeof data.sid !== 'string' || !Array.isArray(data.localIds)) {
             return
         }
@@ -503,15 +513,42 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             emitAccessError('session', data.sid, sessionAccess.reason)
             return
         }
-        const invokedAt = Date.now()
+        // A steered agy row is stamped with its remembered send time (see
+        // steerSentAt); a lost entry falls back to the confirmation time.
+        const confirmedAt = Date.now()
+        const steerSentAt = data.steered === true
+            ? localIds
+                .map((localId) => takeSteerSentAt(data.sid, localId))
+                .filter((at): at is number => typeof at === 'number')
+            : []
+        const invokedAt = steerSentAt.length > 0 ? Math.min(...steerSentAt) : confirmedAt
         let sessionUpdatedAt: number
+        // Only rows that were still uninvoked count as newly delivered. A
+        // replayed acknowledgement after the turn already finished blocked,
+        // and one naming unknown local ids, consume nothing — clearing on
+        // those erased a blocker the agent genuinely reported (#1717).
+        let newlyDelivered = false
         try {
-            sessionUpdatedAt = store.recordMessagesConsumed(
+            const consumedResult = store.recordMessagesConsumed(
                 data.sid,
                 localIds,
                 invokedAt,
-                sessionAccess.value.namespace
+                sessionAccess.value.namespace,
+                // Persist the disposition, not just the live decision below:
+                // the backfill, rewind and merge paths re-derive "was this
+                // answered?" from the transcript long afterwards, and
+                // `invoked_at` alone reads a locally handled command as an
+                // answer the agent never received (#1717).
+                // Session activity follows the acknowledgement, not the row's
+                // transcript position, so a send-time stamp cannot backdate it.
+                {
+                    agentDelivered: data.clearQueuedThinkingGrace !== true && data.maintenance !== true,
+                    joinedTurn: data.steered === true,
+                    activityAt: confirmedAt
+                }
             )
+            sessionUpdatedAt = consumedResult.updatedAt
+            newlyDelivered = consumedResult.consumed > 0
         } catch (err) {
             console.error('recordMessagesConsumed failed', err)
             return
@@ -521,6 +558,48 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             onSessionActivity?.(data.sid, sessionUpdatedAt)
         } catch (err) {
             console.error('onSessionActivity failed', err)
+        }
+
+        // #1717: the blocker clears when the agent actually RECEIVES the
+        // prompt, not when the hub optimistically queues it. Clearing at
+        // queue time erased a footer on an idempotent retry of an
+        // already-consumed message (no new turn started), and on a prompt
+        // cancelled before it was ever delivered.
+        //
+        // `clearQueuedThinkingGrace` is the CLI saying it consumed the row
+        // synchronously and no agent turn will follow: a slash command it
+        // handled itself (Copilot `/model`, Pi `/stats`), a message it rejected
+        // or aborted, or a steer that failed. The operator typed something, so
+        // the row counts as consumed — but the agent never saw it, so whatever
+        // it was waiting on is still unanswered. A successful steer reaches the
+        // agent and reports `steered` instead, so it still clears.
+        //
+        // `maintenance` is the same statement on a separate axis: OpenCode
+        // acknowledges /compact when it DEQUEUES the command, before
+        // compaction starts, so that consumed a command rather than delivering
+        // a prompt. It cannot reuse `clearQueuedThinkingGrace`, because
+        // /compact must KEEP that grace for the prompts queued behind it — so
+        // without its own flag the hub cleared an unanswered blocker, and a
+        // cancellation during setup consumed no rows, leaving it gone.
+        if (data.maintenance === true) {
+            // The thinking start that follows must not delete the footer:
+            // OpenCode sends thinking=true before compaction begins, and that
+            // keepalive was erasing a blocker nothing had answered (#1717).
+            try {
+                onMaintenanceTurn?.(data.sid)
+            } catch (err) {
+                console.error('onMaintenanceTurn failed', err)
+            }
+        }
+
+        if (newlyDelivered
+            && data.clearQueuedThinkingGrace !== true
+            && data.maintenance !== true) {
+            try {
+                onPromptDelivered?.(data.sid, confirmedAt, data.steered === true)
+            } catch (err) {
+                console.error('onPromptDelivered failed', err)
+            }
         }
 
         // Only drop the queued-thinking grace when the CLI explicitly opts in
@@ -533,8 +612,8 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         }
         // Emit only after the DB transaction succeeds. This is an ACK-level
         // batch contract, so preserve its original timestamp even when IDs are
-        // heterogeneous, replayed, or unknown. `steered` is a live-only signal
-        // (never persisted) that marks mid-turn delivery for the web badge.
+        // heterogeneous, replayed, or unknown. `steered` marks mid-turn delivery
+        // for the web badge; clients get it live only.
         onWebappEvent?.({ type: 'messages-consumed', sessionId: data.sid, localIds, invokedAt, ...(data.steered === true ? { steered: true } : {}) })
     })
 
@@ -542,7 +621,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         if (!data || typeof data.sid !== 'string' || !Array.isArray(data.localIds)) {
             return
         }
-        const localIds = data.localIds.filter((id): id is string => typeof id === 'string')
+        let localIds = data.localIds.filter((id): id is string => typeof id === 'string')
         if (localIds.length === 0) return
         const sessionAccess = resolveSessionAccess(data.sid)
         if (!sessionAccess.ok) {
@@ -550,11 +629,21 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             return
         }
         try {
+            if ((sessionAccess.value.metadata as Metadata | null)?.flavor === 'opencode') {
+                // An unwritten prompt can include due scheduled rows. Keep those queued for the scheduler.
+                localIds = localIds.filter(id => {
+                    const row = store.messages.lookupQueuedMessage(data.sid, id)
+                    return row.status !== 'queued' || row.scheduledAt == null
+                })
+                if (!localIds.length) return
+            }
             store.recordMessagesIndeterminate(data.sid, localIds, sessionAccess.value.namespace)
         } catch (err) {
             console.error('recordMessagesIndeterminate failed', err)
             return
         }
+        // The row is held for Retry/Cancel; nothing can confirm the steer anymore.
+        forgetSteerSentAt(data.sid, localIds)
         onWebappEvent?.({ type: 'messages-indeterminate', sessionId: data.sid, localIds })
     })
 
@@ -588,6 +677,8 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             )
             reply({ ok })
             if (ok && data.state === 'queued') {
+                // A later retry must not inherit the discarded steer's send time.
+                forgetSteerSentAt(data.sid, localIds)
                 onWebappEvent?.({ type: 'messages-requeued', sessionId: data.sid, localIds })
             } else if (ok && data.state === 'dispatching') {
                 onWebappEvent?.({ type: 'messages-dispatching', sessionId: data.sid, localIds })
@@ -630,7 +721,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         const sharedCodex = (sessionAccess.value.metadata as Metadata | null)?.capabilities?.concurrentClients
         if (data.reason !== 'cleared' && !sharedCodex) {
             try {
-                onSweepImmediateQueued?.(data.sid, Date.now())
+                onSweepImmediateQueued?.(data.sid, Date.now(), data.holdUndelivered === true)
             } catch (err) {
                 console.error('session-end sweep failed', err)
             }

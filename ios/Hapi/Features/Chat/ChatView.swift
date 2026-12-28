@@ -48,6 +48,16 @@ struct ChatView: View {
     private let session: HubSession
     private let sessionId: String
 
+    private var navigableReplacement: String? {
+        // A review can resume the session while its editor still has unsaved text.
+        if filesOpen || viewerRoute != nil,
+           session.diffReview.isSending(sessionId: sessionId)
+            || session.diffReview.currentSessionId(for: sessionId) != sessionId {
+            return nil
+        }
+        return model.supersededSessionId
+    }
+
     /// The iPhone Duo outer screen: 678pt tall, so chrome is kept minimal.
     private var isFoldedOuterScreen: Bool {
         FoldableDevice.shared.hasHinge && horizontalSizeClass == .compact
@@ -88,6 +98,16 @@ struct ChatView: View {
         self.sessionId = model.sessionId
         self.onOpenLinkedSession = onOpenLinkedSession
         self.onNavigateToSession = onNavigateToSession
+    }
+
+    /// Review comments on a peer's file go to the peer: nil sends to the route's session.
+    private func reviewPromptSender(for route: FileViewerRoute) -> DiffReviewPromptSender? {
+        guard route.sessionId == sessionId else { return nil }
+        return { [interactor = model.interactor] prompt in await interactor.sendPromptText(prompt) }
+    }
+
+    private func openFile(_ link: FilePathLink, in sessionId: String) {
+        viewerRoute = FileViewerRoute(sessionId: sessionId, path: link.path, mode: .file, line: link.line)
     }
 
     var body: some View {
@@ -197,9 +217,7 @@ struct ChatView: View {
         }
         .navigationDestination(isPresented: $filesOpen) {
             FilesView(session: session, sessionId: sessionId) { prompt in
-                model.interactor.sendPromptText(prompt)
-                filesOpen = false
-                viewerRoute = nil
+                await model.interactor.sendPromptText(prompt)
             }
         }
         .onChange(of: filesOpen) { _, isOpen in
@@ -228,27 +246,19 @@ struct ChatView: View {
         .navigationDestination(item: $viewerRoute) { route in
             // A replaced route value must rebuild the screen's @State model
             // (HomeView's chat-push precedent).
-            FileViewerView(session: session, route: route) { prompt in
-                model.interactor.sendPromptText(prompt)
-                viewerRoute = nil
-                filesOpen = false
-            }
-            .id(route)
+            FileViewerView(session: session, route: route, onSendReviewPrompt: reviewPromptSender(for: route))
+                .id(route)
         }
         // Chat markdown citations open the real viewer in full mode with the
         // cited line as a hint chip (replaces the root placeholder alert for
         // this subtree; the destinations above inherit the handler too).
         .handlesHapiLinks(
             openWorkspaceFile: { link in
-                viewerRoute = FileViewerRoute(
-                    sessionId: sessionId,
-                    path: link.path,
-                    mode: .file,
-                    line: link.line
-                )
+                openFile(link, in: sessionId)
             },
             openSession: onOpenLinkedSession
         )
+        .environment(\.openSessionFile) { openFile($1, in: $0) }
         .sheet(isPresented: $scratchlistOpen) {
             ScratchlistView(
                 store: model.scratchlist,
@@ -339,8 +349,8 @@ struct ChatView: View {
         .environment(\.chatPresentationState, model.presentationState)
         .environment(\.hapiMarkdownCache, model.markdownCache)
         .environment(\.chatInteractions, model.interactor)
-        .onChange(of: model.supersededSessionId) {
-            if let superseding = model.supersededSessionId {
+        .onChange(of: navigableReplacement) { _, superseding in
+            if let superseding {
                 onNavigateToSession?(superseding)
             }
         }

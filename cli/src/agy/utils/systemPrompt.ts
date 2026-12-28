@@ -18,14 +18,43 @@ export const AGY_SAFE_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
 ] as const;
 
 /**
- * HAPI MCP tools exposed to Antigravity ACP sessions. Includes the four
+ * HAPI MCP tools exposed on an agy ACP runtime that asks before ACP-supplied
+ * MCP calls. Peer tools are not auto-approved, so they follow the session's
+ * permission mode like any other agy tool.
+ */
+export const AGY_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
+    ...AGY_SAFE_HAPI_MCP_TOOLS,
+    ...PEER_TOOL_NAMES
+] as const;
+
+/**
+ * agy 1.5.2 ran ACP-supplied MCP calls without `session/request_permission`
+ * (google-antigravity/antigravity-cli#1450). The request, and a rejection
+ * that stops the call, are verified on agy 1.5.26, whose `agy acp` reports
+ * 1.5.27 in `agentInfo`. Older or unknown runtimes keep the self-session tools.
+ */
+export function agyHapiMcpToolsFor(
+    agentVersion: string | null | undefined,
+    env: NodeJS.ProcessEnv = process.env
+): readonly HapiMcpToolName[] {
+    if (isPeerToolsDisabled(env)) return AGY_SAFE_HAPI_MCP_TOOLS;
+    const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.exec(agentVersion ?? '');
+    if (!match) return AGY_SAFE_HAPI_MCP_TOOLS;
+    const [major, minor, patch] = [Number(match[1]), Number(match[2]), Number(match[3])];
+    // 1.5.27-beta sorts below 1.5.27.
+    const verified = major !== 1 ? major > 1 : minor !== 5 ? minor > 5 : patch > 27 || (patch === 27 && !match[4]);
+    return verified ? AGY_HAPI_MCP_TOOLS : AGY_SAFE_HAPI_MCP_TOOLS;
+}
+
+/**
+ * HAPI MCP tools exposed to Antigravity ACP sessions. Includes the
  * cross-session peer tools unless `HAPI_DISABLE_PEER_TOOLS` is enabled.
  */
 export function getAgyHapiMcpTools(env: NodeJS.ProcessEnv = process.env): readonly HapiMcpToolName[] {
     if (isPeerToolsDisabled(env)) {
         return AGY_SAFE_HAPI_MCP_TOOLS;
     }
-    return [...AGY_SAFE_HAPI_MCP_TOOLS, ...PEER_TOOL_NAMES];
+    return AGY_HAPI_MCP_TOOLS;
 }
 
 const SESSION_CITATION_CLI_STEER = buildSessionCitationSteerInstruction({

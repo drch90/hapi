@@ -9,6 +9,8 @@ import {
     exitCodeForSpawnPeerError,
     spawnPeer
 } from '@/modules/spawnPeer/spawnPeer'
+import { PEER_RECEIPT_FLAG_HELP, type PeerReplyVia } from '@/modules/pingPeer/replyVia'
+import { assertReceiptFeasible, settleReceipt } from './pingPeer'
 import type { CommandDefinition } from './types'
 
 type ParsedSpawnPeerArgs = {
@@ -24,6 +26,8 @@ type ParsedSpawnPeerArgs = {
     permissionMode?: PermissionMode
     machine?: string
     waitActiveSecs?: number
+    /** `--receipt hub|caller`; absent: no reply is awaited. */
+    receipt?: PeerReplyVia
 }
 
 function showHelp(): void {
@@ -54,8 +58,11 @@ ${chalk.bold('Options:')}
   --effort LEVEL          Effort override (flavor-dependent; e.g. claude high)
   --session-type TYPE     simple | worktree (default: simple; worktree creates a new tree from PATH,
                           which must be a git repository)
-  --permission-mode MODE  Optional; omit = hub/stock default (yolo). Pass to tighten or when named; not cloned from parent
+  --permission-mode MODE  Optional; omit = hub/stock default (yolo). Pass to tighten or when named; not cloned from parent.
+                          yolo selects the agent's own auto-approve mode; always omit the mode for pi and dsh.
+                          Other modes differ per agent
   --wait SECONDS          Active/verify timeout (default 60, or HAPI_WAIT_ACTIVE_SECS)
+  ${PEER_RECEIPT_FLAG_HELP}
 
   Cross-machine: --dir must exist on the TARGET host. Local existence is not required when
   --machine resolves to a different runner than this CLI's settings.machineId.
@@ -222,6 +229,17 @@ export function parseSpawnPeerArgs(args: string[]): ParsedSpawnPeerArgs {
             result.waitActiveSecs = Number(arg.slice('--wait='.length))
             continue
         }
+        if (arg === '--receipt' || arg.startsWith('--receipt=')) {
+            const value = (arg === '--receipt' ? args[++i] : arg.slice('--receipt='.length)) ?? ''
+            if (value !== 'hub' && value !== 'caller') {
+                throw new SpawnPeerError('bad_args', '--receipt requires hub or caller')
+            }
+            if (result.receipt !== undefined) {
+                throw new SpawnPeerError('bad_args', '--receipt may only be specified once')
+            }
+            result.receipt = value
+            continue
+        }
         if (arg.startsWith('-')) {
             throw new SpawnPeerError('bad_args', `unexpected flag: ${arg}`)
         }
@@ -323,6 +341,12 @@ export async function handleSpawnPeerCommand(args: string[]): Promise<void> {
         )
     }
 
+    try {
+        assertReceiptFeasible(parsed.receipt)
+    } catch (error) {
+        throw new SpawnPeerError('bad_args', error instanceof Error ? error.message : String(error))
+    }
+
     const result = await spawnPeer({
         directory: parsed.directory,
         message,
@@ -337,7 +361,8 @@ export async function handleSpawnPeerCommand(args: string[]): Promise<void> {
         onProgress: (line) => console.log(`hapi spawn-peer: ${line}`)
     })
 
-    console.log(chalk.green(`hapi spawn-peer: OK ${result.sessionId}  name="${result.name}"`))
+    const replyNote = await settleReceipt({ explicit: parsed.receipt, task: result, command: 'hapi spawn-peer' })
+    console.log(chalk.green(`hapi spawn-peer: OK ${result.sessionId}  name="${result.name}"${replyNote}`))
 }
 
 export const spawnPeerCommand: CommandDefinition = {

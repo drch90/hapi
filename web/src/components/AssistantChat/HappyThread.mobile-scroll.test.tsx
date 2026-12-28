@@ -158,6 +158,7 @@ function renderSearchThread(options: {
     initialTargetMessageId?: string
     initialTargetMessageQuery?: string
     targetHighlightKind?: 'search' | 'pending-request'
+    targetQuestionFocusId?: string
     searchRequestId?: number
     onLoadMessageContext: (messageId: string) => Promise<boolean>
     onInitialTargetConsumed: () => void
@@ -215,6 +216,7 @@ function renderSearchThread(options: {
                     initialTargetMessageId={targetMessageId ?? undefined}
                     initialTargetMessageQuery={options.initialTargetMessageQuery}
                     targetHighlightKind={options.targetHighlightKind}
+                    targetQuestionFocusId={options.targetQuestionFocusId}
                     searchRequestId={options.searchRequestId}
                     onLoadMessageContext={options.onLoadMessageContext}
                     onInitialTargetConsumed={options.onInitialTargetConsumed}
@@ -930,6 +932,45 @@ describe('search target loading', () => {
         expect(onLoadMessageContext).not.toHaveBeenCalled()
         expect(onInitialTargetConsumed).toHaveBeenCalledOnce()
     })
+    it('waits for the answer control when a pending question anchor renders first', async () => {
+        const onInitialTargetConsumed = vi.fn()
+        const onLoadMessageContext = vi.fn().mockResolvedValue(false)
+        searchTargetTestState.extras = { messagesVersion: 1, historyVersion: 0 }
+        let showAnswer = false
+        searchTargetTestState.renderMessages = () => (
+            <div data-hapi-source-message-id="tool-call:question-tool">
+                <details>
+                    <summary>Question details</summary>
+                    {showAnswer ? (
+                        <div data-question-request-id="question-request">
+                            <textarea aria-label="Answer" />
+                        </div>
+                    ) : null}
+                </details>
+            </div>
+        )
+        const { renderHappyThread } = renderSearchThread({
+            initialTargetMessageId: 'tool-call:question-tool',
+            targetHighlightKind: 'pending-request',
+            targetQuestionFocusId: 'question-request',
+            onLoadMessageContext,
+            onInitialTargetConsumed,
+            messagesVersion: 1,
+            historyVersion: 0,
+            rawMessagesCount: 1,
+        })
+        const result = render(renderHappyThread())
+        expect(onInitialTargetConsumed).not.toHaveBeenCalled()
+        showAnswer = true
+        result.rerender(renderHappyThread())
+
+        act(() => { vi.advanceTimersByTime(75) })
+        expect(result.getByRole('textbox', { name: 'Answer' })).toHaveFocus()
+        expect(result.container.querySelector('details')).toHaveAttribute('open')
+        expect(onInitialTargetConsumed).toHaveBeenCalledOnce()
+        expect(onLoadMessageContext).not.toHaveBeenCalled()
+    })
+
     it('clears a fallback card highlight when the search target is dismissed', async () => {
         const onLoadMessageContext = vi.fn().mockResolvedValue(true)
         const onInitialTargetConsumed = vi.fn()
@@ -1001,6 +1042,30 @@ describe('search target loading', () => {
         expect(result.container.querySelector('strong [data-hapi-source-search-match="true"]'))
             .toBeInTheDocument()
         expect(onInitialTargetConsumed).toHaveBeenCalledTimes(1)
+    })
+
+    it('opens the closed disclosure a match sits in', async () => {
+        searchTargetTestState.extras = { messagesVersion: 1, historyVersion: 0 }
+        searchTargetTestState.renderMessages = () => (
+            <div data-hapi-source-message-id="target-message">
+                <details data-testid="other"><summary>Other</summary>nothing here</details>
+                <details data-testid="earlier"><summary>Earlier replies</summary><p>needle</p></details>
+            </div>
+        )
+        const { renderHappyThread } = renderSearchThread({
+            initialTargetMessageId: 'target-message',
+            initialTargetMessageQuery: 'needle',
+            onLoadMessageContext: vi.fn().mockResolvedValue(true),
+            onInitialTargetConsumed: vi.fn(),
+            messagesVersion: 1,
+            historyVersion: 0,
+            rawMessagesCount: 1
+        })
+        const result = render(renderHappyThread())
+        await act(async () => { await Promise.resolve() })
+
+        expect(result.getByTestId('earlier')).toHaveAttribute('open')
+        expect(result.getByTestId('other')).not.toHaveAttribute('open')
     })
 
     it('loads context after the runtime catches up when the target is not in the latest window', () => {
@@ -1875,5 +1940,177 @@ describe('cached re-entry tail-sync indicator', () => {
             vi.advanceTimersByTime(0)
         })
         expect(queryIndicator(container)).toBeNull()
+    })
+})
+
+describe('HappyThread gentle upward scroll', () => {
+    it('does not snap back to bottom when scrolling up in sub-pixel steps', () => {
+        searchTargetTestState.extras = { messagesVersion: 1, historyVersion: 0 }
+        const queryClient = new QueryClient({
+            defaultOptions: { queries: { retry: false } }
+        })
+        const { container } = render(
+            <QueryClientProvider client={queryClient}>
+                <I18nProvider>
+                    <HappyThread
+                        api={{ getHubSettings: vi.fn().mockResolvedValue({ sessionSummaryContract: false, sessionSummaryInChat: false }) } as unknown as ApiClient}
+                        session={{ metadata: {} } as Session}
+                        sessionId="gentle-scroll-session"
+                        metadata={null}
+                        disabled={false}
+                        onRefresh={vi.fn()}
+                        onViewModeChange={vi.fn()}
+                        isSyncingTail={false}
+                        isCatchingUpFromCache={false}
+                        messagesWarning={null}
+                        hasMoreMessages={false}
+                        isLoadingMoreMessages={false}
+                        onLoadMore={vi.fn().mockResolvedValue({ status: 'exhausted' })}
+                        onCancelLoadMore={vi.fn()}
+                        unseenCount={0}
+                        rawMessagesCount={1}
+                        normalizedMessagesCount={1}
+                        messagesVersion={1}
+                        historyVersion={0}
+                        forceScrollToken={0}
+                        outlineOpen={false}
+                        outlineItems={[]}
+                        onOutlineOpenChange={vi.fn()}
+                    />
+                </I18nProvider>
+            </QueryClientProvider>
+        )
+
+        const viewport = container.querySelector<HTMLElement>('.chat-scroll-y')
+        expect(viewport).not.toBeNull()
+        if (!viewport) return
+
+        let currentScrollTop = 1000
+        Object.defineProperty(viewport, 'scrollHeight', { configurable: true, value: 1500 })
+        Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 500 })
+        Object.defineProperty(viewport, 'scrollTop', {
+            configurable: true,
+            get: () => currentScrollTop,
+            set: (val: number) => {
+                currentScrollTop = val
+            }
+        })
+
+        const scrollToSpy = vi.fn((options?: ScrollToOptions | number, y?: number) => {
+            if (typeof options === 'object' && options?.top !== undefined) {
+                currentScrollTop = Math.min(1000, options.top)
+            } else if (typeof y === 'number') {
+                currentScrollTop = Math.min(1000, y)
+            }
+        })
+        viewport.scrollTo = scrollToSpy as unknown as typeof viewport.scrollTo
+
+        // Finish initial scroll settling while pinned at bottom
+        act(() => {
+            vi.advanceTimersByTime(2_000)
+        })
+        scrollToSpy.mockClear()
+
+        // Simulate gentle 0.5px-per-frame upward trackpad scroll past MANUAL_SCROLL_EPSILON_PX (1px) and AUTO_SCROLL_RESUME_THRESHOLD_PX (48px)
+        for (let step = 0; step < 120; step += 1) {
+            currentScrollTop -= 0.5
+            act(() => {
+                viewport.dispatchEvent(new Event('scroll'))
+            })
+        }
+
+        expect(scrollToSpy).not.toHaveBeenCalled()
+        expect(currentScrollTop).toBe(940)
+    })
+
+    it('does not snap back when reversing upward in sub-pixel steps after resuming tail-follow near bottom', () => {
+        searchTargetTestState.extras = { messagesVersion: 1, historyVersion: 0 }
+        const queryClient = new QueryClient({
+            defaultOptions: { queries: { retry: false } }
+        })
+        const { container } = render(
+            <QueryClientProvider client={queryClient}>
+                <I18nProvider>
+                    <HappyThread
+                        api={{ getHubSettings: vi.fn().mockResolvedValue({ sessionSummaryContract: false, sessionSummaryInChat: false }) } as unknown as ApiClient}
+                        session={{ metadata: {} } as Session}
+                        sessionId="gentle-reverse-session"
+                        metadata={null}
+                        disabled={false}
+                        onRefresh={vi.fn()}
+                        onViewModeChange={vi.fn()}
+                        isSyncingTail={false}
+                        isCatchingUpFromCache={false}
+                        messagesWarning={null}
+                        hasMoreMessages={false}
+                        isLoadingMoreMessages={false}
+                        onLoadMore={vi.fn().mockResolvedValue({ status: 'exhausted' })}
+                        onCancelLoadMore={vi.fn()}
+                        unseenCount={0}
+                        rawMessagesCount={1}
+                        normalizedMessagesCount={1}
+                        messagesVersion={1}
+                        historyVersion={0}
+                        forceScrollToken={0}
+                        outlineOpen={false}
+                        outlineItems={[]}
+                        onOutlineOpenChange={vi.fn()}
+                    />
+                </I18nProvider>
+            </QueryClientProvider>
+        )
+
+        const viewport = container.querySelector<HTMLElement>('.chat-scroll-y')
+        expect(viewport).not.toBeNull()
+        if (!viewport) return
+
+        let currentScrollTop = 1000
+        Object.defineProperty(viewport, 'scrollHeight', { configurable: true, value: 1500 })
+        Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 500 })
+        Object.defineProperty(viewport, 'scrollTop', {
+            configurable: true,
+            get: () => currentScrollTop,
+            set: (val: number) => {
+                currentScrollTop = val
+            }
+        })
+
+        const scrollToSpy = vi.fn((options?: ScrollToOptions | number, y?: number) => {
+            if (typeof options === 'object' && options?.top !== undefined) {
+                currentScrollTop = Math.min(1000, options.top)
+            } else if (typeof y === 'number') {
+                currentScrollTop = Math.min(1000, y)
+            }
+        })
+        viewport.scrollTo = scrollToSpy as unknown as typeof viewport.scrollTo
+
+        act(() => {
+            vi.advanceTimersByTime(2_000)
+        })
+        scrollToSpy.mockClear()
+
+        // Scroll up to 900, then scroll down to 952.5 (47.5px from bottom, within 48px threshold)
+        // so tail-follow resumes with baseline 952.5.
+        currentScrollTop = 900
+        act(() => {
+            viewport.dispatchEvent(new Event('scroll'))
+        })
+        currentScrollTop = 952.5
+        act(() => {
+            viewport.dispatchEvent(new Event('scroll'))
+        })
+        scrollToSpy.mockClear()
+
+        // Reverse upward by two 0.5px steps -> 951.5 (48.5px from bottom, 1.0px accumulated)
+        // and then continue upward; must not snap back to 1000.
+        for (let step = 0; step < 10; step += 1) {
+            currentScrollTop -= 0.5
+            act(() => {
+                viewport.dispatchEvent(new Event('scroll'))
+            })
+        }
+
+        expect(scrollToSpy).not.toHaveBeenCalled()
+        expect(currentScrollTop).toBe(947.5)
     })
 })

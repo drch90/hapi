@@ -107,7 +107,7 @@ android {
             value.toInt().also { require(it > 0) { "hapiVersionCode must be positive" } }
         }.orElse(gitCommitCount ?: 1).get()
         // Tracks the hapi CLI/hub release train.
-        versionName = providers.gradleProperty("hapiVersionName").orElse("0.37.2").get()
+        versionName = providers.gradleProperty("hapiVersionName").orElse("0.37.5").get()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -176,6 +176,7 @@ android {
         buildConfig = true
     }
 
+    val ciTestForks = providers.gradleProperty("ciTestForks").map(String::toInt).orElse(1)
     testOptions {
         // Robolectric specimens resolve fonts, drawables and strings.
         unitTests.isIncludeAndroidResources = true
@@ -183,12 +184,14 @@ android {
             // Robolectric resolves its Android runtime outside Gradle; use
             // the same canonical Maven Central endpoint as mavenCentral().
             test.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
-            // Chat pipeline smoke tests replay golden fixtures from the repo
-            // root (same wiring as :core:protocol / :core:data).
-            test.systemProperty(
-                "hapi.fixtures.dir",
-                rootDir.parentFile.resolve("shared/fixtures").absolutePath,
-            )
+            test.maxParallelForks = ciTestForks.get()
+            // Keep the three Robolectric workers off the runner during the data module's timing tests.
+            if (test.name == "testDebugUnitTest" && ciTestForks.get() > 1) {
+                test.mustRunAfter(":core:data:testDebugUnitTest")
+            }
+            val fixtures = rootDir.parentFile.resolve("shared/fixtures")
+            test.inputs.dir(fixtures).withPathSensitivity(PathSensitivity.RELATIVE)
+            test.systemProperty("hapi.fixtures.dir", fixtures.absolutePath)
         }
     }
 }
@@ -223,7 +226,8 @@ dependencies {
     implementation(libs.zxing.android.embedded)
 
     // Generated images (chat, B-M2d2): loader wired in HubGraph over the
-    // authed + disk-cached hub image client.
+    // authed + disk-cached hub image client. coil-svg adds the SVG decoder
+    // registered on that loader (and the files viewer's local one).
     implementation(libs.coil.compose)
     implementation(libs.coil.svg)
     implementation(libs.coil.gif)
@@ -263,6 +267,9 @@ dependencies {
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.test.runner)
+    // Terminal device test drives the real socket.io client against a local
+    // loopback MockWebServer (127.0.0.1 ws://, cleartext allowed only in the
+    // debug network security config).
     androidTestImplementation(libs.okhttp.mockwebserver)
 
     // JVM unit tests (ViewModel combine logic with fake stores).
@@ -271,6 +278,8 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.turbine)
     // Generated media fetch tests: real HTTP round-trip against localhost.
+    // Terminal socket client frame-layer tests drive a real OkHttp WebSocket
+    // against MockWebServer (same pattern as :core:data gateway tests).
     testImplementation(libs.okhttp.mockwebserver)
     // Visual specimens (Compose rendered under Robolectric native graphics).
     testImplementation(platform(libs.androidx.compose.bom))

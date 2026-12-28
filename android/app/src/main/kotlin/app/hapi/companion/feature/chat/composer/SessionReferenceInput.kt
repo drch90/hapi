@@ -71,6 +71,7 @@ internal class SessionEditText(context: Context) : AppCompatEditText(context) {
     var changed: (String) -> Unit = {}
     var selectionChanged: (() -> Unit)? = null
     var focusChanged: ((Boolean) -> Unit)? = null
+    var pasteAttachments: (() -> Boolean)? = null
     var linkColor: Int = 0
     var chipColor: Int = 0
     private var replacing = false
@@ -177,6 +178,9 @@ internal class SessionEditText(context: Context) : AppCompatEditText(context) {
     }
     override fun onTextContextMenuItem(id: Int): Boolean {
         if (!isEnabled) return true
+        if ((id == android.R.id.paste || id == android.R.id.pasteAsPlainText) && pasteAttachments?.invoke() == true) {
+            return true
+        }
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val start = minOf(selectionStart, selectionEnd).coerceAtLeast(0)
         val end = maxOf(selectionStart, selectionEnd).coerceAtLeast(start)
@@ -201,7 +205,7 @@ internal class SessionEditText(context: Context) : AppCompatEditText(context) {
 internal fun SessionReferenceInput(value: String, onChange: (String, Int, Int) -> Unit, sessionId: String,
     sessions: List<SessionSummary>, machineLabel: (String?) -> String, focusRequest: Long, modifier: Modifier = Modifier,
     enabled: Boolean = true, caretPosition: Int = -1, adoptCaret: Boolean = false, showSessionSuggestions: Boolean = true,
-    onFocusChange: (Boolean) -> Unit = {}) {
+    onFocusChange: (Boolean) -> Unit = {}, onPasteFromClipboard: (() -> Boolean)? = null) {
     val focusRequester = remember { FocusRequester() }
     var editor by remember { mutableStateOf<SessionEditText?>(null) }
     var isFocused by remember { mutableStateOf(false) }
@@ -209,6 +213,7 @@ internal fun SessionReferenceInput(value: String, onChange: (String, Int, Int) -
     var selectionRange by remember { mutableStateOf(TextRange.Zero) }
     val latestChange by rememberUpdatedState(onChange)
     val latestFocusChange by rememberUpdatedState(onFocusChange)
+    val latestPasteFromClipboard by rememberUpdatedState(onPasteFromClipboard)
     val colors = MaterialTheme.colorScheme
     val hint = stringResource(R.string.chat_composer_placeholder)
     val candidates = remember(sessions, query, sessionId, machineLabel) {
@@ -253,6 +258,7 @@ internal fun SessionReferenceInput(value: String, onChange: (String, Int, Int) -
                 view.setTextColor(colors.onSurface.toArgb()); view.setHintTextColor(colors.onSurfaceVariant.toArgb())
                 view.textSize = 16f; view.hint = hint
                 view.focusChanged = { isFocused = it; latestFocusChange(it) }
+                view.pasteAttachments = { latestPasteFromClipboard?.invoke() == true }
                 // External mention insertion supplies a wire caret. Do not
                 // report the intermediate chip replacement as a user edit.
                 view.selectionChanged = null

@@ -128,6 +128,7 @@
                 "os": "linux",
                 "path": "<tmp>/project",
                 "startedBy": "runner",
+                "startedCliMtimeMs": "<build>",
                 "startedFromRunner": true,
                 "version": "<version>"
               },
@@ -161,6 +162,7 @@
               "os": "linux",
               "path": "<tmp>/project",
               "startedBy": "runner",
+              "startedCliMtimeMs": "<build>",
               "startedFromRunner": true,
               "version": "<version>"
             },
@@ -194,6 +196,7 @@
               "os": "linux",
               "path": "<tmp>/project",
               "startedBy": "runner",
+              "startedCliMtimeMs": "<build>",
               "startedFromRunner": true,
               "version": "<version>"
             },
@@ -224,6 +227,7 @@
               "os": "linux",
               "path": "<tmp>/project",
               "startedBy": "runner",
+              "startedCliMtimeMs": "<build>",
               "startedFromRunner": true,
               "version": "<version>"
             },
@@ -261,6 +265,7 @@
               "os": "linux",
               "path": "<tmp>/project",
               "startedBy": "runner",
+              "startedCliMtimeMs": "<build>",
               "startedFromRunner": true,
               "version": "<version>"
             },
@@ -297,6 +302,7 @@
               "os": "linux",
               "path": "<tmp>/project",
               "startedBy": "runner",
+              "startedCliMtimeMs": "<build>",
               "startedFromRunner": true,
               "version": "<version>"
             },
@@ -334,6 +340,7 @@
               "os": "linux",
               "path": "<tmp>/project",
               "startedBy": "runner",
+              "startedCliMtimeMs": "<build>",
               "startedFromRunner": true,
               "startingMode": "remote",
               "version": "<version>"
@@ -371,6 +378,7 @@
               "os": "linux",
               "path": "<tmp>/project",
               "startedBy": "runner",
+              "startedCliMtimeMs": "<build>",
               "startedFromRunner": true,
               "startingMode": "remote",
               "version": "<version>"
@@ -412,6 +420,7 @@
                 "compact"
               ],
               "startedBy": "runner",
+              "startedCliMtimeMs": "<build>",
               "startedFromRunner": true,
               "startingMode": "remote",
               "tools": [
@@ -455,6 +464,7 @@
                 "compact"
               ],
               "startedBy": "runner",
+              "startedCliMtimeMs": "<build>",
               "startedFromRunner": true,
               "startingMode": "remote",
               "tools": [
@@ -588,6 +598,7 @@
         "CLAUDE_CODE_ENTRYPOINT": "sdk-ts",
         "CLI_API_TOKEN": "parity-token",
         "DEV": "false",
+        "GIT_CEILING_DIRECTORIES": "<tmp>",
         "HAPI_API_URL": "<hub>",
         "HAPI_CLAUDE_PATH": "<lib>/src/parity/fakes/fake-claude.ts",
         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",
@@ -626,6 +637,7 @@
         "CLAUDE_CODE_ENTRYPOINT": "sdk-ts",
         "CLI_API_TOKEN": "parity-token",
         "DEV": "false",
+        "GIT_CEILING_DIRECTORIES": "<tmp>",
         "HAPI_API_URL": "<hub>",
         "HAPI_CLAUDE_PATH": "<lib>/src/parity/fakes/fake-claude.ts",
         "HAPI_CLI_EXECUTABLE": "<lib>/bin/hapi.cjs",

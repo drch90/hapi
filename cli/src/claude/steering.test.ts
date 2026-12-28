@@ -159,10 +159,11 @@ describe('Claude steer reservations', () => {
         expect(h.client.emitSteerIndeterminate).not.toHaveBeenCalled();
     });
 
-    it('does not strand a durable dispatch when /clear drops its local reservation before writing', async () => {
+    it('does not strand a durable dispatch when a queue reset drops its local reservation before writing', async () => {
         const h = harness();
         h.client.setSteerDeliveryState.mockImplementationOnce(async () => {
-            h.queue.pushIsolateAndClear('/clear', h.target.mode, 'clear');
+            h.queue.reset();
+            h.queue.pushIsolated('/clear', h.target.mode, 'clear');
             return true;
         });
         expect(await h.steering.steer('guidance')).toMatchObject({ steered: false });
@@ -174,18 +175,19 @@ describe('Claude steer reservations', () => {
     it('settles a written input echoed after /clear was queued without replaying it', async () => {
         const h = harness();
         await h.steering.steer('guidance');
-        h.queue.pushIsolateAndClear('/clear', h.target.mode, 'clear');
+        h.queue.pushIsolated('/clear', h.target.mode, 'clear');
         await h.steering.acknowledge(h.uuid());
         expect(h.client.emitMessagesConsumed).toHaveBeenCalledOnce();
         expect(h.queue.queue.map(item => item.localId)).toEqual(['clear']);
         expect(h.send).toHaveBeenCalledOnce();
     });
 
-    it('keeps a message held when /clear races the queued-state restore acknowledgement', async () => {
+    it('keeps a message held when a queue reset races the queued-state restore acknowledgement', async () => {
         const h = harness();
         h.send.mockReturnValueOnce(false);
         h.client.setSteerDeliveryState.mockResolvedValueOnce(true).mockImplementationOnce(async () => {
-            h.queue.pushIsolateAndClear('/clear', h.target.mode, 'clear');
+            h.queue.reset();
+            h.queue.pushIsolated('/clear', h.target.mode, 'clear');
             return true;
         });
         expect(await h.steering.steer('guidance')).toMatchObject({ steered: false });

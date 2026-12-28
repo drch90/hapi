@@ -1,6 +1,7 @@
 import { fromMarkdown } from 'mdast-util-from-markdown'
 import { gfmFromMarkdown } from 'mdast-util-gfm'
 import { gfm } from 'micromark-extension-gfm'
+import { safeParseDisplayLinksInput } from './displayLinks'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from './modes'
 import { isObject } from './utils'
 
@@ -656,6 +657,45 @@ function isHiddenAssistantOutput(content: unknown): boolean {
     return Boolean(data?.isMeta) || Boolean(data?.isCompactSummary) || Boolean(data?.isSidechain)
 }
 
+/** The prose a reader sees for an assistant row, Markdown intact: no footer, echoed task result or echoed delegation prompt. */
+function readVisibleAssistantText(
+    content: unknown,
+    context?: SearchableMessageContext
+): (BoundedText & { isAgyPlannerMessage: boolean }) | null {
+    const isAgyPlannerMessage = isObject(content)
+        && content.type === 'output'
+        && isObject(content.data)
+        && content.data.type === 'agy_message'
+    const directText = typeof content === 'string'
+        ? content
+        : isObject(content) && content.type === 'text' && typeof content.text === 'string'
+            ? content.text
+            : null
+    const plainText = directText ?? (isAgyPlannerMessage ? extractAssistantPlainText(content) : null)
+    const extracted = plainText !== null
+        ? { text: plainText, truncated: false }
+        : isAgyPlannerMessage ? null : extractSearchableAssistantPlainText(content, context)
+    if (!extracted) return null
+    return {
+        text: stripNotifySummaryFooter(isAgyPlannerMessage ? stripAgyEchoedTaskResult(extracted.text) : extracted.text),
+        truncated: extracted.truncated,
+        isAgyPlannerMessage
+    }
+}
+
+/**
+ * An assistant row's prose as it was written. `extractSearchableMessageText`
+ * decides which rows are prose, but its text is made for an index: Markdown
+ * stripped, on one line.
+ */
+export function extractAssistantMarkdown(value: unknown): string | null {
+    const record = unwrapRoleWrappedRecordEnvelope(value)
+    if (!record || (record.role !== 'agent' && record.role !== 'assistant') || isHiddenAssistantOutput(record.content)) return null
+    const text = readVisibleAssistantText(record.content)?.text
+    // Not the first line's indentation, which can make it a code block.
+    return text?.replace(/^(?:[ \t]*\r?\n)+/, '').trimEnd() || null
+}
+
 /** Extract only user-visible user/assistant prose from a stored role envelope. */
 export function extractSearchableMessageText(
     value: unknown,
@@ -686,38 +726,15 @@ export function extractSearchableMessageText(
             }
         }
         const renderKey = getMessageRenderKey(record.content)
-        const isAgyPlannerMessage = isObject(record.content)
-            && record.content.type === 'output'
-            && isObject(record.content.data)
-            && record.content.data.type === 'agy_message'
-        const directText = typeof record.content === 'string'
-            ? record.content
-            : isObject(record.content)
-                && record.content.type === 'text'
-                && typeof record.content.text === 'string'
-                ? record.content.text
-                : null
-        const extracted = isAgyPlannerMessage
-            ? (() => {
-                const text = directText ?? extractAssistantPlainText(record.content)
-                return text === null ? null : { text, truncated: false }
-            })()
-            : directText !== null
-                ? { text: directText, truncated: false }
-                : extractSearchableAssistantPlainText(record.content, context)
-        if (!extracted) return null
-
-        const rawText = stripNotifySummaryFooter(
-            isAgyPlannerMessage
-                ? stripAgyEchoedTaskResult(extracted.text)
-                : extracted.text
-        )
+        const visible = readVisibleAssistantText(record.content, context)
+        if (!visible) return null
+        const { text: rawText, isAgyPlannerMessage } = visible
         const normalized = normalizeSearchableMarkdownTextWithMetadata(
             rawText,
             context?.maxSourceCharacters
         )
         if (!normalized || (isAgyPlannerMessage && getAgyTaskLogId(normalizeSearchablePlainText(rawText) ?? ''))) return null
-        const truncated = extracted.truncated || normalized.truncated
+        const truncated = visible.truncated || normalized.truncated
         return {
             role: 'assistant',
             text: normalized.text,
@@ -754,6 +771,10 @@ export function hasUnreadMessageContent(value: unknown): boolean {
         if (data.type === 'generated-image') {
             const id = data.imageId ?? data.image_id
             return typeof id === 'string' && id.trim().length > 0
+        }
+        if (data.type === 'display-links') {
+            // Match web normalizer: only count cards that still render a URL.
+            return safeParseDisplayLinksInput(data.urls).length > 0
         }
     }
     return false
@@ -799,6 +820,12 @@ export function hasConversationMessageContent(value: unknown): boolean {
         return typeof data.callId === 'string' && data.callId.trim().length > 0
     }
     if (data.type === 'generated-image') return hasConversationBlock(data.imageId ?? data.image_id)
+    if (data.type === 'display-links') {
+        // Same predicate as hasUnreadMessageContent — a shell-published card alone
+        // is real conversation (composer @ + sidebar visibility). Count only URLs
+        // that survive shared validation so invalid-only lists do not mark unread.
+        return safeParseDisplayLinksInput(data.urls).length > 0
+    }
     if (data.type === 'plan' || data.type === 'plan_update') {
         const entries = data.entries ?? data.plan ?? data.update ?? data.items ?? data.steps
         return Array.isArray(entries) && entries.length > 0

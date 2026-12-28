@@ -647,6 +647,21 @@ describe('HappyComposer generic model/effort value buttons', () => {
         expect(runtime.cancelRun).not.toHaveBeenCalled()
     })
 
+    it('disables Stop and Escape for an offline OpenCode session with a retained question', () => {
+        localStorage.setItem('hapi.fue.v1.rich-composer-mentions', '1')
+        renderComposer('opencode', {
+            active: false,
+            allowSendWhenInactive: true,
+            agentState: { requests: { question: { tool: 'AskUserQuestion', arguments: {}, createdAt: 1 } } }
+        })
+
+        const stop = screen.getByRole('button', { name: 'Abort' })
+        expect(stop).toBeDisabled()
+        fireEvent.click(stop)
+        fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' })
+        expect(runtime.cancelRun).not.toHaveBeenCalled()
+    })
+
     it('keeps settings and input focus during IME Escape', () => {
         localStorage.setItem('hapi.fue.v1.rich-composer-mentions', '1')
         runtime.snapshot.thread.isRunning = true
@@ -662,4 +677,30 @@ describe('HappyComposer generic model/effort value buttons', () => {
         expect(screen.queryByText('Permission Mode')).toBeNull()
     })
 
+})
+
+it('lets the user stop an OpenCode session that is waiting on an autonomous question', () => {
+    renderComposer('opencode', {
+        agentState: { requests: { question: { tool: 'AskUserQuestion', arguments: {}, createdAt: 1 } } }
+    })
+
+    const stop = screen.getByRole('button', { name: 'Abort' }) as HTMLButtonElement
+    expect(stop.disabled).toBe(false)
+    fireEvent.click(stop)
+    expect(runtime.cancelRun).toHaveBeenCalledOnce()
+})
+
+describe('HappyComposer Claude plugin status', () => {
+    afterEach(cleanup)
+
+    it('shows it while the session is active and no terminal controls it', () => {
+        const agentState = { claudePluginStatus: { ci: 'build 1' } }
+        renderComposer('claude', { active: true, agentState })
+        expect(screen.getByTestId('claude-plugin-status').textContent).toBe('ci: build 1')
+        for (const props of [{ active: false }, { active: true, controlledByUser: true }]) {
+            cleanup()
+            renderComposer('claude', { ...props, agentState })
+            expect(screen.queryByTestId('claude-plugin-status')).toBeNull()
+        }
+    })
 })

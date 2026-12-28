@@ -57,7 +57,7 @@ describe('native Antigravity usage recovery', () => {
         expect(runner.getAgyNativeUsage).toHaveBeenCalledTimes(1)
         expect(runner.getAgyNativeUsage).toHaveBeenCalledWith('machine', { conversationId, fromIndex: 0, since: start })
         expect(store.usage.getScanStates([saved.id]).size).toBe(0)
-        const summary = getUsageSummary(store, 'default', '7d')
+        const summary = await getUsageSummary(store, 'default', '7d')
         expect(summary.byAgent).toEqual([expect.objectContaining({ key: 'agy', requests: 1,
             inputTokens: 170, outputTokens: 50, cacheReadTokens: 40, cacheCreationTokens: 10, totalTokens: 220 })])
         expect(summary.byModel.map(row => row.key)).toEqual(['unknown'])
@@ -65,7 +65,7 @@ describe('native Antigravity usage recovery', () => {
         expect(store.sessions.getSessionByNamespace(saved.id, 'default')).toEqual(saved)
         now += 30_001
         await sync.refresh()
-        expect(getUsageSummary(store, 'default', 'all').totals.requests).toBe(1)
+        expect((await getUsageSummary(store, 'default', 'all')).totals.requests).toBe(1)
     })
 
     it('retains native times and known models through live replays, parser/epoch rebuilds and session merges', async () => {
@@ -78,19 +78,19 @@ describe('native Antigravity usage recovery', () => {
                 request_id: 'native-request', model: 'actual-request-model',
                 agy_usage: { input_tokens: 120, output_tokens: 50, cache_read_tokens: 40, cache_write_tokens: 10 } }
         } } })
-        expect(getUsageSummary(store, 'default', '7d').totals.requests).toBe(0)
-        expect(getUsageSummary(store, 'default', 'all').byModel[0]?.key).toBe('actual-request-model')
+        expect((await getUsageSummary(store, 'default', '7d')).totals.requests).toBe(0)
+        expect((await getUsageSummary(store, 'default', 'all')).byModel[0]?.key).toBe('actual-request-model')
         await sync.refresh()
         expect(store.usage.getEvents([saved.id])[0]).toMatchObject({ sourceSeq: 0, createdAt: start, model: 'actual-request-model' })
         store.messages.bumpMessageEpoch(saved.id)
-        expect(getUsageSummary(store, 'default', 'all').totals.requests).toBe(1)
+        expect((await getUsageSummary(store, 'default', 'all')).totals.requests).toBe(1)
         // Parser upgrades and message rebuilds both use replaceEvents.
         store.usage.recordScan(saved.id, store.messages.getMessageEpoch(saved.id), 0, [], true)
         expect(store.usage.getEvents([saved.id])).toHaveLength(1)
         const target = session('merged')
         store.usage.transferSession(saved.id, target.id)
         expect(store.usage.getEvents([target.id])[0]?.sourceSeq).toBe(0)
-        expect(getUsageSummary(store, 'default', 'all').totals.requests).toBe(1)
+        expect((await getUsageSummary(store, 'default', 'all')).totals.requests).toBe(1)
     })
 
     it('groups resumed native conversations and deduplicates summaries in another HAPI row', async () => {
@@ -108,7 +108,7 @@ describe('native Antigravity usage recovery', () => {
                 request_id: 'second', model: 'native-model', agy_usage: { input_tokens: 120, output_tokens: 50,
                     cache_read_tokens: 40, cache_write_tokens: 10 } }
         } } })
-        const summary = getUsageSummary(store, 'default', 'all')
+        const summary = await getUsageSummary(store, 'default', 'all')
         expect(summary.totals).toMatchObject({ requests: 2, totalTokens: 440, sessions: 2 })
         expect(summary.byModel.find(row => row.key === 'native-model')?.requests).toBe(1)
     })
@@ -125,7 +125,7 @@ describe('native Antigravity usage recovery', () => {
         await new AgyNativeUsageSync(store, () => runner as never).refresh()
         expect(runner.getAgyNativeUsage).toHaveBeenCalledTimes(1)
         expect(runner.getOnlineMachinesByNamespace).toHaveBeenCalledWith('default')
-        expect(getUsageSummary(store, 'tenant', 'all').totals.requests).toBe(0)
+        expect((await getUsageSummary(store, 'tenant', 'all')).totals.requests).toBe(0)
     })
 
     it('continues past missing native stores and rejects changed identities, unsafe counts and pre-HAPI timestamps', async () => {
@@ -139,7 +139,7 @@ describe('native Antigravity usage recovery', () => {
         })
         const sync = new AgyNativeUsageSync(store, () => runner as never)
         await sync.refresh()
-        expect(getUsageSummary(store, 'default', 'all').totals.requests).toBe(1)
+        expect((await getUsageSummary(store, 'default', 'all')).totals.requests).toBe(1)
         now += 30_001
         runner.getAgyNativeUsage.mockImplementation(async () => page([call('wrong-conversation')], { conversationId: otherConversationId }))
         await sync.refresh()
@@ -175,7 +175,7 @@ describe('native Antigravity usage recovery', () => {
         now += 30_001
         await sync.refresh()
         expect(runner.getAgyNativeUsage.mock.calls[17]?.[1].fromIndex).toBe(5)
-        expect(getUsageSummary(store, 'default', 'all').totals.requests).toBe(2)
+        expect((await getUsageSummary(store, 'default', 'all')).totals.requests).toBe(2)
     })
 
     it('accepts native trajectory resets without erasing already consumed requests', async () => {
@@ -191,6 +191,6 @@ describe('native Antigravity usage recovery', () => {
         runner.getAgyNativeUsage.mockImplementation(async () => page([call('after-reset')], { nextIndex: 2 }))
         await sync.refresh()
         expect(runner.getAgyNativeUsage.mock.calls[2]?.[1].fromIndex).toBe(1)
-        expect(getUsageSummary(store, 'default', 'all').totals.requests).toBe(2)
+        expect((await getUsageSummary(store, 'default', 'all')).totals.requests).toBe(2)
     })
 })

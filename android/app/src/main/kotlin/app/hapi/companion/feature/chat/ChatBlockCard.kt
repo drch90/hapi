@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.chat
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import app.hapi.companion.feature.chat.blocks.AgentEventBlockView
@@ -8,7 +9,9 @@ import app.hapi.companion.feature.chat.blocks.AgentReasoningBlockView
 import app.hapi.companion.feature.chat.blocks.AgentTextBlockView
 import app.hapi.companion.feature.chat.blocks.CliOutputBlockView
 import app.hapi.companion.feature.chat.blocks.CodexReviewBlockView
+import app.hapi.companion.feature.chat.blocks.DisplayLinksBlockView
 import app.hapi.companion.feature.chat.blocks.GeneratedImageBlockView
+import app.hapi.companion.feature.chat.blocks.SessionReceiptBlockView
 import app.hapi.companion.feature.chat.blocks.ToolCallBlockView
 import app.hapi.companion.feature.chat.blocks.ToolGroupBlockView
 import app.hapi.companion.feature.chat.blocks.UserTextBlockView
@@ -18,11 +21,13 @@ import app.hapi.protocol.chat.AgentTextBlock
 import app.hapi.protocol.chat.ChatBlock
 import app.hapi.protocol.chat.CliOutputBlock
 import app.hapi.protocol.chat.CodexReviewBlock
+import app.hapi.protocol.chat.DisplayLinksBlock
 import app.hapi.protocol.chat.GeneratedImageBlock
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolGroupBlock
 import app.hapi.protocol.chat.UserTextBlock
 import app.hapi.protocol.chat.VisibleChatBlock
+import app.hapi.protocol.chat.sessionReceipt
 import coil.ImageLoader
 
 /**
@@ -54,6 +59,8 @@ data class ChatMedia(
      */
     val workspacePath: () -> String? = { null },
     val generatedImageUrl: (imageId: String) -> String?,
+    /** Workspace root of another session, for images in a peer's quoted reply; may arrive after the card. */
+    val peerWorkspacePath: @Composable (sessionId: String) -> String? = { null },
 )
 
 val LocalChatMedia = staticCompositionLocalOf {
@@ -91,12 +98,17 @@ fun ChatBlockCard(
     processSteps: Int? = null,
 ) {
     when (block) {
-        is UserTextBlock -> UserTextBlockView(block, modifier)
+        is UserTextBlock -> {
+            val receipt = remember(block.text, block.meta) { block.sessionReceipt }
+            if (receipt == null) UserTextBlockView(block, modifier)
+            else SessionReceiptBlockView(block.id, receipt, modifier)
+        }
         is AgentTextBlock -> AgentTextBlockView(block, modifier)
         is AgentReasoningBlock -> AgentReasoningBlockView(block, modifier)
         is AgentEventBlock -> AgentEventBlockView(block, modifier)
         is CliOutputBlock -> CliOutputBlockView(block, modifier)
         is GeneratedImageBlock -> GeneratedImageBlockView(block, modifier)
+        is DisplayLinksBlock -> DisplayLinksBlockView(block, modifier)
         is CodexReviewBlock -> CodexReviewBlockView(block, modifier)
         is ToolCallBlock -> ToolCallBlockView(block, basePath, modifier, processSteps)
         is ToolGroupBlock -> ToolGroupBlockView(block, basePath, modifier)

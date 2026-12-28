@@ -1,5 +1,7 @@
 import type { AttachmentMetadata, MessageStatus } from '@/types/api'
 import type { ThreadGoal } from '@/types/api'
+import type { BackgroundWorkRef } from '@hapi/protocol/backgroundWork'
+import type { RoundSegment } from '@hapi/protocol/schemas'
 import type { InlineMediaSource } from '@/chat/inlineMediaSource'
 
 export type UsageData = {
@@ -38,18 +40,22 @@ export type RoundSummary = {
     durationMs?: number
     generationMs?: number
     generationOutputTokens?: number
+    /** Every segment of a turn split by a steer, as reported at its end. */
+    segments?: RoundSegment[]
+    /** The segment this response group shows; the other totals are the turn's. */
+    segment?: RoundSegment & { last: boolean }
 }
 
 export type AgentEvent =
     | { type: 'switch'; mode: 'local' | 'remote' }
-    | { type: 'message'; message: string }
+    | { type: 'message'; message: string; /** Pi extension custom message label */ customType?: string }
     | { type: 'error'; message: string }
     | { type: 'title-changed'; title: string }
     | { type: 'limit-reached'; endsAt: number; limitType: string }
     | { type: 'limit-warning'; /** 0–1 ratio (e.g. 0.9 = 90%), integer-precision via CLI pipe format */ utilization: number; endsAt: number; limitType: string }
     | { type: 'ready' }
     | { type: 'api-error'; retryAttempt: number; maxRetries: number; error: unknown }
-    | { type: 'turn-duration'; durationMs: number; targetMessageId?: string; provider?: 'codex'; turnId?: string; generationMs?: number; generationOutputTokens?: number }
+    | { type: 'turn-duration'; durationMs: number; targetMessageId?: string; provider?: 'codex'; turnId?: string; generationMs?: number; generationOutputTokens?: number; segments?: RoundSegment[] }
     | { type: 'turn-summary'; summary: RoundSummary }
     | { type: 'token-count'; info: unknown; provider?: 'codex'; turnId?: string; model?: string | null }
     | { type: 'microcompact'; trigger: string; preTokens: number; tokensSaved: number }
@@ -93,6 +99,7 @@ export type ToolResult = {
     uuid: string
     parentUUID: string | null
     permissions?: ToolResultPermission
+    background?: BackgroundWorkRef
 }
 
 export type GeneratedImageContent = {
@@ -103,6 +110,18 @@ export type GeneratedImageContent = {
     uuid: string
     parentUUID: string | null
     source?: InlineMediaSource
+}
+
+export type DisplayLinkItem = {
+    href: string
+    title?: string
+}
+
+export type DisplayLinksContent = {
+    type: 'display-links'
+    urls: DisplayLinkItem[]
+    uuid: string
+    parentUUID: string | null
 }
 
 export type CodexReviewFinding = {
@@ -140,6 +159,7 @@ export type NormalizedAgentContent =
     | ToolUse
     | ToolResult
     | GeneratedImageContent
+    | DisplayLinksContent
     | {
         type: 'codex-review'
         review: CodexReview
@@ -189,11 +209,13 @@ export type NormalizedMessage = ({
 
 export type ToolPermission = {
     id: string
+    instanceId?: string
     status: 'pending' | 'approved' | 'denied' | 'canceled' | 'resolved'
     reason?: string
     mode?: string
     allowedTools?: string[]
     decision?: 'approved' | 'approved_for_session' | 'denied' | 'abort'
+    answerSubmitted?: boolean
     answers?: Record<string, string[]> | Record<string, { answers: string[] }>
     date?: number
     createdAt?: number | null
@@ -229,6 +251,7 @@ export type ChatToolCall = {
     nativeKind?: string | null
     result?: unknown
     permission?: ToolPermission
+    background?: BackgroundWorkRef
 }
 
 export type UserTextBlock = {
@@ -321,6 +344,17 @@ export type GeneratedImageBlock = {
     meta?: unknown
 }
 
+export type DisplayLinksBlock = {
+    kind: 'display-links'
+    id: string
+    localId: string | null
+    createdAt: number
+    invokedAt?: number | null
+    urls: DisplayLinkItem[]
+    roundSummary?: RoundSummary
+    meta?: unknown
+}
+
 export type AgentEventBlock = {
     kind: 'agent-event'
     id: string
@@ -346,4 +380,4 @@ export type ToolCallBlock = {
     meta?: unknown
 }
 
-export type ChatBlock = UserTextBlock | AgentTextBlock | AgentReasoningBlock | CodexReviewBlock | CliOutputBlock | ToolCallBlock | GeneratedImageBlock | AgentEventBlock
+export type ChatBlock = UserTextBlock | AgentTextBlock | AgentReasoningBlock | CodexReviewBlock | CliOutputBlock | ToolCallBlock | GeneratedImageBlock | DisplayLinksBlock | AgentEventBlock

@@ -32,6 +32,7 @@ import androidx.navigation.NavType
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
 import app.hapi.companion.R
+import app.hapi.companion.Routes
 import app.hapi.companion.ui.components.FullTextAction
 import app.hapi.companion.feature.chat.blocks.*
 import app.hapi.companion.feature.chat.composer.DictationController
@@ -40,6 +41,7 @@ import app.hapi.companion.ui.markdown.LocalMarkdownRenderCache
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.NeutralChatSurfaces
 import app.hapi.companion.ui.theme.ReadingColumn
+import app.hapi.companion.feature.sessions.SessionExportSupport
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.protocol.chat.*
 import kotlinx.coroutines.Dispatchers
@@ -59,7 +61,14 @@ internal fun ChatHost(
     onOpenReference: (String) -> Unit = onNavigateToSession,
     onNewInDirectory: ((String?, String) -> Unit)? = null,
     onOpenFile: (String, Int?) -> Unit,
+    onOpenSessionFile: (sessionId: String, path: String, line: Int?) -> Unit,
+    onOpenSession: (String) -> Unit,
     onOpenScratchlist: (() -> Unit)?,
+    onOpenTerminal: (() -> Unit)? = null,
+    /** Agent PTY panel VM; null in tests/previews without a hub graph. */
+    agentTerminal: app.hapi.companion.feature.agentterminal.AgentTerminalViewModel? = null,
+    /** null ⇒ no export entry in the chat overflow menu (tests / previews). */
+    sessionExport: SessionExportSupport? = null,
 ) {
     val navigation = rememberNavController()
     val entry by navigation.currentBackStackEntryAsState()
@@ -74,6 +83,8 @@ internal fun ChatHost(
     val latestBack by rememberUpdatedState(onBack)
     val latestNavigate by rememberUpdatedState(onNavigateToSession)
     val latestReference by rememberUpdatedState(onOpenReference)
+    val latestOpenSession by rememberUpdatedState(onOpenSession)
+    val latestOpenSessionFile by rememberUpdatedState(onOpenSessionFile)
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
@@ -92,14 +103,29 @@ internal fun ChatHost(
     }
 
     // Keep session events alive while any inspector is covering the conversation.
+    // Supersession is claimed through the retained id (single consumption):
+    // the event is the prompt, the claim decides who navigates.
     LaunchedEffect(viewModel, context) {
         viewModel.events.collect { event ->
             when (event) {
                 is ChatEvent.OpenReference -> latestReference(event.sessionId)
-                is ChatEvent.SessionSuperseded -> latestNavigate(event.sessionId)
+                is ChatEvent.SessionSuperseded -> {
+                    if (viewModel.consumeSupersededBySessionId(event.sessionId)) {
+                        latestNavigate(event.sessionId)
+                    }
+                }
                 ChatEvent.SessionDeleted -> latestBack()
                 is ChatEvent.Notice -> launch { snackbar.showSnackbar(chatNoticeText(context, event.notice)) }
             }
+        }
+    }
+    // A replacement retained while another destination covered this host
+    // (the scratchlist route, whose own collector Back cancels mid-wait)
+    // is consumed here on return, so Back never lands on the obsolete id.
+    val supersededBy by viewModel.supersededBySessionId.collectAsState()
+    LaunchedEffect(supersededBy, viewModel) {
+        supersededBy?.let { id ->
+            if (viewModel.consumeSupersededBySessionId(id)) latestNavigate(id)
         }
     }
 
@@ -146,15 +172,31 @@ internal fun ChatHost(
         ChatInteractions(state.flavor, state.permissionOverrides, viewModel::resolvePermission, viewModel::retryFailedMessage)
     }
     val openFile: (String, Int?) -> Unit = { path, line -> pauseReading(); onOpenFile(path, line) }
+    val openSessionFile: (String, String, Int?) -> Unit = remember(viewModel, reading) {
+        { id, path, line -> pauseReading(); latestOpenSessionFile(id, path, line) }
+    }
+    // A citation to ANOTHER session pushes that chat over this one, so the
+    // transcript leaves the screen: pause reading (it resumes on Back). A
+    // citation to THIS session navigates nowhere and nothing re-composes this
+    // screen, so it must not pause — otherwise the visible chat would stop
+    // acknowledging rendered activity and loading older history until it is
+    // recreated (review: "Preserve transcript visibility for self-citations").
+    val openCitation: (String) -> Unit = { targetId ->
+        if (!Routes.isSelfCitation(viewModel.sessionId, targetId)) {
+            pauseReading()
+            latestOpenSession(targetId)
+        }
+    }
     NeutralChatSurfaces {
         app.hapi.companion.feature.chat.media.ChatImageGallery(state.blocks, media) {
             CompositionLocalProvider(
                 LocalChatInspection provides actions,
                 LocalChatInteractions provides interactions,
                 LocalChatMedia provides media,
+                LocalOpenSessionFile provides openSessionFile,
                 LocalMarkdownRenderCache provides viewModel.markdownCache,
                 LocalMarkdownLinkHandler provides rememberChatLinkHandler(
-                    onOpenFile = openFile, onOpenSession = viewModel::openReference, workspacePath = state.basePath,
+                    onOpenFile = openFile, onOpenSession = openCitation, workspacePath = state.basePath,
                 ),
             ) {
                 Box(Modifier.fillMaxSize()) {
@@ -165,6 +207,10 @@ internal fun ChatHost(
                                 dictation = dictation, onOpenFiles = { pauseReading(); onOpenFiles() }, onOpenFile = openFile,
                                 onOpenScratchlist = onOpenScratchlist?.let { open -> { pauseReading(); open() } },
                                 onNewInDirectory = onNewInDirectory,
+                                onOpenSession = openCitation,
+                                onOpenTerminal = onOpenTerminal?.let { open -> { pauseReading(); open() } },
+                                agentTerminal = agentTerminal,
+                                sessionExport = sessionExport,
                                 transcriptList = transcriptList, readingState = reading,
                             )
                         }

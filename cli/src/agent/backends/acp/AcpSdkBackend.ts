@@ -1,5 +1,6 @@
 import type { AgentFlavor } from '@hapi/protocol';
 import type { AgentBackend, AgentMessage, AgentSessionConfig, FormElicitationRequest, FormElicitationResponse, PermissionRequest, PermissionResponse, PromptContent } from '@/agent/types';
+import { ACP_REQUEST_ABORT_REASON } from '@/agent/types';
 import { asString, isObject } from '@hapi/protocol';
 import { AcpStdioTransport, isAcpIndeterminateError, type AcpStderrError } from './AcpStdioTransport';
 import { AcpMessageHandler, type AcpTextChunkMode } from './AcpMessageHandler';
@@ -10,7 +11,8 @@ import {
     childToolCallScope,
     MAIN_TOOL_CALL_SCOPE,
     type ToolCallEventKind,
-    type ToolCallScope
+    type ToolCallScope,
+    toUrlSafeRequestId,
 } from './toolCallLifetimes';
 import { defaultToolCallLifetimeStore, type ToolCallLifetimeStore } from './toolCallLifetimeStore';
 import { createHash, randomUUID } from 'node:crypto';
@@ -35,6 +37,7 @@ type PendingPermission = {
 type PendingElicitation = {
     sessionId: string;
     settle: (response: FormElicitationResponse) => void;
+    cancelLocally: (reason: string) => void;
 };
 
 type AcpPromptUsage = {
@@ -141,7 +144,14 @@ function userMessageChunkText(update: unknown): string | null {
 
 export class AcpSdkBackend implements AgentBackend {
     private transport: AcpStdioTransport | null = null;
+    private readonly extensionHandlers = new Map<string, (params: unknown, requestId: string | number | null) => Promise<unknown>>();
     private permissionHandler: ((request: PermissionRequest) => void) | null = null;
+    private exitListener?: () => void;
+
+    setExitListener(listener: () => void): void {
+        this.exitListener = listener;
+    }
+
     private stderrErrorHandler: ((error: AcpStderrError) => void) | null = null;
     private readonly pendingPermissions = new Map<string, PendingPermission>();
     // A stop also cancels agy requests still waiting for their tool update.
@@ -250,6 +260,7 @@ export class AcpSdkBackend implements AgentBackend {
         command: string;
         args?: string[];
         env?: Record<string, string>;
+        spawnProcess?: Parameters<typeof AcpStdioTransport.create>[0]['spawnProcess'];
         /** Working directory passed to the spawned process (v2 `opencode acp` ignores `--cwd`). */
         spawnCwd?: string;
         /** v2 model switching: use `session/set_config_option('model')` instead of `session/set_model` (removed in v2). */
@@ -318,7 +329,8 @@ export class AcpSdkBackend implements AgentBackend {
             command: this.options.command,
             args: this.options.args,
             env: this.options.env,
-            cwd: this.options.spawnCwd
+            cwd: this.options.spawnCwd,
+            spawnProcess: this.options.spawnProcess
         });
         const transport = await this.transportOpening;
 
@@ -338,14 +350,16 @@ export class AcpSdkBackend implements AgentBackend {
             this.stderrErrorHandler?.(error);
         });
 
+        if (this.exitListener) this.transport.onExit(this.exitListener);
+
         this.transport.registerRequestHandler('session/request_permission', async (params, requestId) => {
             return await this.handlePermissionRequest(params, requestId);
         });
 
         if (this.options.elicitationForm) {
-            this.transport.registerRequestHandler('elicitation/create', async (params) => {
-                return await this.handleElicitationRequest(params);
-            });
+            this.transport.registerRequestHandler('elicitation/create', (params, _id, signal) => {
+                return this.handleElicitationRequest(params, signal);
+            }, { cancellable: this.options.flavor === 'opencode' });
         }
 
         const response = await withRetry(
@@ -485,12 +499,15 @@ export class AcpSdkBackend implements AgentBackend {
 
     registerExtensionRequestHandler(
         method: string,
-        handler: (params: unknown, requestId: string | number | null) => Promise<unknown>
+        handler: (params: unknown, requestId: string | number | null) => Promise<unknown>,
+        acceptNotification = false
     ): void {
         if (!this.transport) {
             throw new Error('ACP transport not initialized');
         }
         this.transport.registerRequestHandler(method, handler);
+        if (acceptNotification) this.extensionHandlers.set(method, handler);
+        else this.extensionHandlers.delete(method);
     }
 
     async setMode(sessionId: string, modeId: string): Promise<void> {
@@ -1109,8 +1126,12 @@ export class AcpSdkBackend implements AgentBackend {
         onUsage?: (usage: Extract<AgentMessage, { type: 'usage' }>) => void;
     }): {
         dispatched: Promise<void>;
-        /** Settles when the agent answers, before late output is drained. */
-        answered: Promise<void>;
+        /**
+         * Settles when the agent answers, before late output is drained:
+         * `cancelled` when ACP returned `stopReason: 'cancelled'`, `refused`
+         * for an explicit error, `lost` when the answer is unknown.
+         */
+        answered: Promise<'answered' | 'cancelled' | 'refused' | 'lost'>;
         /** Resolves with the ACP stopReason (`cancelled` after session/cancel). */
         completed: Promise<string | null>;
     } {
@@ -1166,7 +1187,12 @@ export class AcpSdkBackend implements AgentBackend {
             });
         });
 
-        const answered = request.completed.then(() => {}, () => {});
+        const answered = request.completed.then(
+            (response) => (isObject(response) && asString(response.stopReason) === 'cancelled'
+                ? 'cancelled' as const
+                : 'answered' as const),
+            (error: unknown) => isAcpIndeterminateError(error) ? 'lost' as const : 'refused' as const
+        );
         return { dispatched: request.dispatched, answered, completed };
     }
 
@@ -1209,12 +1235,14 @@ export class AcpSdkBackend implements AgentBackend {
     private settlePendingElicitations(sessionId?: string): void {
         for (const pending of Array.from(this.pendingElicitations)) {
             if (sessionId === undefined || pending.sessionId === sessionId) {
-                pending.settle({ action: 'cancel' });
+                pending.cancelLocally(sessionId === undefined
+                    ? ACP_REQUEST_ABORT_REASON.connectionClosed
+                    : ACP_REQUEST_ABORT_REASON.locallyCancelled);
             }
         }
     }
 
-    private async handleElicitationRequest(params: unknown): Promise<FormElicitationResponse> {
+    private async handleElicitationRequest(params: unknown, signal?: AbortSignal): Promise<FormElicitationResponse> {
         const cancel: FormElicitationResponse = { action: 'cancel' };
         if (!isObject(params) || params.mode !== 'form' || !this.formElicitationHandler) {
             return cancel;
@@ -1229,21 +1257,32 @@ export class AcpSdkBackend implements AgentBackend {
             ? this.resolveToolCallLifetimeId(agentToolCallId, 'request', sessionId)
             : null;
         const requestId = toolCallId ? this.toolCallLifetimes.allocateRequestId(toolCallId) : null;
+        const localCancellation = this.options.flavor === 'opencode' ? new AbortController() : undefined;
+        // A local cancellation still needs to send a reply over ACP. Only the
+        // downstream form handler sees the combined signal.
+        const formSignal = localCancellation
+            ? signal ? AbortSignal.any([signal, localCancellation.signal]) : localCancellation.signal
+            : signal;
         const request: FormElicitationRequest = {
             sessionId,
             ...(toolCallId && requestId ? { toolCallId, requestId } : {}),
             message: asString(params.message) ?? '',
-            requestedSchema: params.requestedSchema
+            requestedSchema: params.requestedSchema,
+            ...(formSignal ? { signal: formSignal } : {})
         };
 
         return await new Promise<FormElicitationResponse>((resolve) => {
             const pending: PendingElicitation = {
                 sessionId,
                 settle: (response) => {
-                    this.pendingElicitations.delete(pending);
+                    if (!this.pendingElicitations.delete(pending)) return;
                     if (requestId) this.liveRequestIds.delete(requestId);
                     if (toolCallId) this.toolCallLifetimes.settleRequest(toolCallId);
                     resolve(response);
+                },
+                cancelLocally: (reason) => {
+                    pending.settle(cancel);
+                    localCancellation?.abort(reason);
                 }
             };
             this.pendingElicitations.add(pending);
@@ -1550,6 +1589,12 @@ export class AcpSdkBackend implements AgentBackend {
     }
 
     private handleNotification(method: string, params: unknown): void {
+        // Cursor sends its non-blocking extensions (todos, tasks, images) as notification frames.
+        const extension = this.extensionHandlers.get(method);
+        if (extension) {
+            void extension(params, null).catch((error) => logger.debug('[ACP] Extension notification failed', { method, error }));
+            return;
+        }
         if (method === 'session/update') {
             this.handleSessionUpdate(params);
         } else if (method === OPENCODE_CHILD_UPDATE_METHOD && this.options.childSessionUpdates) {
@@ -1962,7 +2007,7 @@ export class AcpSdkBackend implements AgentBackend {
             title,
             kind,
             ...(nativeName ? { nativeName, nativeArgs } : {}),
-            ...(agy && hapiRequestId !== toolCallId ? { additionalPermission: true } : {}),
+            ...(agy && hapiRequestId !== toUrlSafeRequestId(toolCallId) ? { additionalPermission: true } : {}),
             ...(agy ? { nativeMeta: params._meta ?? toolCall._meta } : {}),
             rawInput,
             rawOutput,

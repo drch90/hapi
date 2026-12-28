@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Session } from './types'
 import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,6 +14,7 @@ const socketHarness = vi.hoisted(() => ({
     sockets: [] as Array<{
         connected: boolean
         connectCalls: number
+        dropVolatile?: boolean
         connectImmediately: boolean
         emitted: Array<{ event: string; args: unknown[] }>
         volatileEmitted: Array<{ event: string; args: unknown[] }>
@@ -113,7 +114,7 @@ vi.mock('socket.io-client', () => ({
             volatile: {
                 emit: (event: string, ...args: unknown[]) => {
                     state.volatileEmitted.push({ event, args })
-                    return socket.emit(event, ...args)
+                    if (!state.dropVolatile) socket.emit(event, ...args)
                 }
             },
             io: { opts: { reconnection: true } }
@@ -137,6 +138,8 @@ vi.mock('axios', () => ({
 }))
 
 import { ApiSessionClient, isExternalUserMessage, IncomingMessageFilter } from './apiSession'
+import { SharedCodexProjection } from '../codex/shared/projection'
+import { SharedCodexQueue } from '../codex/shared/queue'
 
 function createSession(overrides: Partial<Session> = {}): Session {
     return {
@@ -317,6 +320,29 @@ describe('ApiSessionClient lazy materialization', () => {
         client.close()
     })
 
+    it('marks a Codex steer as such on the acknowledgement that follows its row, which can be new to the hub', async () => {
+        socketHarness.sockets.length = 0
+        const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+        const queue = new SharedCodexQueue({ request: vi.fn() }, 'thread', join(mkdtempSync(join(tmpdir(), 'hapi-steer-')), 'queue.json'),
+            (ids, steered) => client.emitMessagesConsumed(ids, { steered }), vi.fn())
+        const projection = new SharedCodexProjection(client, 'thread', (id, content, turnPrompt) => queue.committed(id, content, turnPrompt))
+        for (const [turnId, clientId] of [['turn-1', 'task'], ['turn-1', 'answer'], ['turn-2', 'next']]) {
+            await projection.notification('item/completed', { threadId: 'thread', turnId,
+                item: { id: `item-${clientId}`, type: 'userMessage', clientId, content: [{ type: 'text', text: clientId }] } })
+        }
+        const wire = socketHarness.sockets[0]!.emitted.flatMap(({ event, args }) => {
+            const payload = args[0] as { localId?: string; localIds?: string[]; steered?: boolean }
+            if (event === 'message') return [['message', payload.localId]]
+            return event === 'messages-consumed' ? [['consumed', ...payload.localIds!, payload.steered]] : []
+        })
+        expect(wire).toEqual([
+            ['consumed', 'task', undefined], ['message', 'task'], ['consumed', 'task', undefined],
+            ['consumed', 'answer', true], ['message', 'answer'], ['consumed', 'answer', true],
+            ['consumed', 'next', undefined], ['message', 'next'], ['consumed', 'next', undefined]
+        ])
+        client.close()
+    })
+
     it('materializes on non-text user activity and preserves following agent events', async () => {
         socketHarness.sockets.length = 0
         const pendingMaterialization = deferred<Session>()
@@ -428,11 +454,12 @@ describe('ApiSessionClient lazy materialization', () => {
         socket.triggerConnect()
         await flushTask
 
+        // The connect that flushes the queue must not follow session-end
+        // with a session-alive, which would mark the ended session active.
         expect(socket.emitted.map((entry) => entry.event)).toEqual([
             'message',
             'message',
-            'session-end',
-            'session-alive'
+            'session-end'
         ])
         client.close()
     })
@@ -2163,6 +2190,29 @@ describe('ApiSessionClient runtime heartbeat', () => {
         client.close()
     })
 
+    it('delivers state changes when the transport is busy, and only lets repeated heartbeats drop', () => {
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets.at(-1)!
+        socket.connected = true
+        socket.dropVolatile = true
+        socket.emitted.length = 0
+
+        client.keepAlive(false, 'remote')
+        client.keepAlive(true, 'remote')
+        client.keepAlive(true, 'remote')
+        client.keepAlive(false, 'remote')
+        // A turn that starts offline is replayed on connect; its end must still arrive.
+        socket.connected = false
+        client.keepAlive(true, 'remote')
+        socket.triggerConnect()
+        client.keepAlive(false, 'remote')
+
+        expect(socket.emitted
+            .filter((entry) => entry.event === 'session-alive')
+            .map((entry) => (entry.args[0] as { thinking: boolean }).thinking)).toEqual([false, true, false, true, false])
+        client.close()
+    })
+
     it('releases queued messages, latestKeepAlive, and terminal replay buffer on close()', () => {
         const client = new ApiSessionClient('token', createSession())
         client.emitAgentTerminalOutput('x'.repeat(4096))
@@ -2198,6 +2248,20 @@ describe('ApiSessionClient durable status identity', () => {
 });
 
 describe('ApiSessionClient metadata cancellation and reconnect ordering', () => {
+    it('skips an opted-in no-op without emitting a metadata update', async () => {
+        const client = new ApiSessionClient('token', createSession({
+            namespace: 'default', metadata: { path: '/tmp', host: 'fixture' }
+        }))
+        const socket = socketHarness.sockets.at(-1)!
+        try {
+            client.updateMetadata(current => current, { skipUnchanged: true })
+            expect(await client.flushMetadata()).toBe(true)
+            expect(socket.timeoutEmits.some(({ event }) => event === 'update-metadata')).toBe(false)
+        } finally {
+            client.close()
+        }
+    })
+
     it('abandons a retrying updateMetadata write without sending when signal aborts', async () => {
         socketHarness.sockets.length = 0
         axiosHarness.get.mockResolvedValue({ data: { messages: [] } })
@@ -2554,6 +2618,118 @@ describe('ApiSessionClient metadata cancellation and reconnect ordering', () => 
             client.close()
         } finally {
             vi.useRealTimers()
+        }
+    })
+})
+
+describe('ApiSessionClient after session-end', () => {
+    const lifecycleEvents = (socket: (typeof socketHarness.sockets)[number]) =>
+        socket.emitted.map((entry) => entry.event).filter((event) => event === 'session-end' || event === 'session-alive')
+
+    beforeEach(() => {
+        socketHarness.sockets.length = 0
+        axiosHarness.get.mockReset()
+        axiosHarness.get.mockImplementation(async (url: string) => (
+            String(url).endsWith('/messages')
+                ? { data: { messages: [] } }
+                : { data: { session: { metadataVersion: 0, metadata: null } } }
+        ))
+    })
+
+    it('requests a hold on the final session-end after a child exit', () => {
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets[0]!
+        try {
+            client.holdUndeliveredOnEnd()
+            client.sendSessionDeath('error')
+            expect(socket.emitted.find(e => e.event === 'session-end')?.args[0])
+                .toMatchObject({ reason: 'error', holdUndelivered: true })
+        } finally {
+            client.close()
+        }
+    })
+
+    it('does not announce the session alive when it reconnects after session-end', () => {
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets[0]!
+        client.keepAlive(true, 'remote')
+
+        // Transport drops; socket.io buffers session-end and flushes it before
+        // the reconnect's 'connect' handler runs.
+        socket.connected = false
+        socket.trigger('disconnect', 'transport close')
+        socket.emitted.length = 0
+        client.sendSessionDeath('terminated')
+        socket.triggerConnect()
+
+        try {
+            expect(lifecycleEvents(socket)).toEqual(['session-end'])
+        } finally {
+            client.close()
+        }
+    })
+
+    it('drops a heartbeat sent after session-end', () => {
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets[0]!
+        client.keepAlive(true, 'remote')
+        socket.emitted.length = 0
+
+        client.sendSessionDeath('terminated')
+        // A winding-down agent can still report thinking/mode changes.
+        client.keepAlive(false, 'remote')
+
+        try {
+            expect(lifecycleEvents(socket)).toEqual(['session-end'])
+        } finally {
+            client.close()
+        }
+    })
+})
+
+describe('ApiSessionClient background task snapshot', () => {
+    it('repeats the latest snapshot before the heartbeat when it reconnects', () => {
+        socketHarness.sockets.length = 0
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets[0]!
+        client.keepAlive(false, 'remote')
+        client.sendClaudeSessionMessage({
+            type: 'system',
+            subtype: 'background_tasks_changed',
+            uuid: 'snapshot-1',
+            tasks: [{ task_id: 'bg-1', task_type: 'shell', description: 'build' }]
+        } as never)
+        socket.connected = false
+        socket.trigger('disconnect', 'transport close')
+        socket.emitted.length = 0
+        socket.triggerConnect()
+
+        try {
+            expect(socket.emitted.map((entry) => entry.event)
+                .filter((event) => event === 'message' || event === 'session-alive')).toEqual(['message', 'session-alive'])
+            expect(JSON.stringify(socket.emitted.find((entry) => entry.event === 'message'))).toContain('bg-1')
+        } finally {
+            client.close()
+        }
+    })
+})
+
+describe('ApiSessionClient peer reply waits', () => {
+    it('counts overlapping waits, and one that fails', async () => {
+        const client = new ApiSessionClient('token', createSession())
+        const counts: Array<number | undefined> = []
+        vi.spyOn(client, 'updateMetadata').mockImplementation((handler) => {
+            counts.push(handler({ path: '/', host: 'h' } as never).peerReplyWaits)
+        })
+        try {
+            let reply!: () => void
+            const first = client.trackPeerReplyWait(new Promise<void>((resolve) => { reply = resolve }))
+            await expect(client.trackPeerReplyWait(Promise.reject(new Error('gone')))).rejects.toThrow('gone')
+            reply()
+            await first
+            expect(counts).toEqual([1, 2, 1, 0])
+        } finally {
+            client.close()
         }
     })
 })

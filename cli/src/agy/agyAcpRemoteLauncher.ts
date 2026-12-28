@@ -9,23 +9,27 @@ import { hashObject } from '@/utils/deterministicJson';
 import { RemoteModeDisplay } from '@/ui/ink/RemoteModeDisplay';
 import { convertAgentMessage } from '@/agent/messageConverter';
 import { GenerationClock } from '@/agent/generationClock';
+import type { RoundSegment } from '@hapi/protocol/schemas';
 import { createAcpSessionTitleSync, registerAcpSessionTitleSync, type AcpSessionTitleController } from '@/agent/acpSessionTitle';
 import type { AgentMessage, FormElicitationRequest, FormElicitationResponse, McpServerStdio, PermissionRequest, PromptContent } from '@/agent/types';
 import { formatAcpImageEchoToken, type AcpAvailableCommand, type AcpSdkBackend } from '@/agent/backends/acp';
 import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
-import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
+import { toAcpMcpServers } from '@/agent/backends/acp/toAcpMcpServers';
 import { buildHapiMcpBridge, type HapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
 import { AcpPermissionHandler } from '@/modules/common/permission/AcpPermissionHandler';
 import {
     listSlashCommands,
     type ListSlashCommandsResponse,
     type SlashCommand
 } from '@/modules/common/slashCommands';
+import { reserveQueuedSteer } from '@/modules/common/remote/reserveQueuedSteer';
 import {
     RemoteLauncherBase,
     type RemoteLauncherDisplayContext,
     type RemoteLauncherExitReason
 } from '@/modules/common/remote/RemoteLauncherBase';
+import { waitForAcpShutdownSettlement } from '@/modules/common/remote/settleAcpLauncherShutdown';
 import type { SessionEffort, SessionModel } from '@/api/types';
 import type { AgySession } from './session';
 import { parseToolCallLifetimeId } from '@/agent/backends/acp/toolCallLifetimes';
@@ -36,25 +40,40 @@ import {
     AGY_WAKEUP_CONTINUE_PROMPT,
     addAgyUsage,
     advanceAgyTurnTranscriptCursor,
+    agyTerminalPlannerEndIndex,
     agyTranscriptPaths,
+    buildAgyBackgroundCompletionToolResult,
+    buildAgyBackgroundKilledToolResult,
     convertAgyReactiveSteps,
     defaultAgyBrainDir,
-    extractAgyBackgroundTaskIds,
+    extractAgyBackgroundCommandRecords,
+    extractAgyBackgroundTaskId,
+    extractKilledBackgroundTasks,
     inspectAgyReactiveSteps,
     inspectSyntheticBackgroundCommandMatch,
+    isAgyTurnDoneInTranscript,
+    isAgyStepContentTruncated,
+    matchAgyBackgroundTaskId,
+    matchesBackgroundTaskId,
+    parseCompletedBackgroundTasks,
     readAgyTranscriptStepsAfter,
+    readFreshAgyTranscriptLatestStepIndex,
+    readFreshAgyTranscriptStepsAfter,
     readLatestAgyTranscriptStepIndex,
     resolveAgyBackgroundTaskIds,
+    settleCompletedBackgroundCommandsFromTranscript,
     supportsAgyLiveIdleWakeups,
+    type AgyCompletedBackgroundTask,
     type AgyOpenBackgroundCommand,
-    type AgyReactiveTimingConfig
+    type AgyReactiveTimingConfig,
+    type AgyTranscriptStep
 } from './agyReactiveWakeup';
 import type { AgyMode, PermissionMode } from './types';
 import { AGY_SIGN_IN_REQUIRED_MESSAGE } from './agySignIn';
-import { probeAgySignIn } from '@/modules/common/agyModels';
+import { chooseAgyTokenStorage, probeAgySignIn } from '@/modules/common/agyModels';
 import { createAgyAcpBackend } from './utils/agyAcpBackend';
 import { buildAgyPromptContent } from './utils/agyPromptContent';
-import { AGY_SAFE_HAPI_MCP_TOOLS, getAgyHapiMcpTools, getAgySystemPromptAppend } from './utils/systemPrompt';
+import { AGY_SAFE_HAPI_MCP_TOOLS, agyHapiMcpToolsFor, getAgySystemPromptAppend } from './utils/systemPrompt';
 import { applyAgySessionTitleFallback } from './agySessionTitle';
 import { readAgyConversationTitle } from './agyNativeTitle';
 import {
@@ -71,15 +90,21 @@ type UsageMessage = Extract<AgentMessage, { type: 'usage' }>;
 
 const STEER_CANCEL_GRACE_MS = 3_000;
 const CANCEL_HARD_STOP_MS = 10_000;
-// Bound on how long a kill waits for the running turn to settle.
-const KILL_SETTLE_MS = 5_000;
+const STALLED_TURN_MS = 60_000;
 const PROMPT_SEND_POLL_MS = 50;
 const ECHO_BUFFER_LIMIT = 64 * 1024;
 const REACTIVE_POLL_MS = 350;
+// Cold web opens load only the latest 20 messages; re-emit an unchanged
+// context snapshot once enough persisted messages have followed it so the
+// composer meter stays inside the latest page on reopen.
+const CONTEXT_USAGE_REEMIT_AFTER_MESSAGES = 12;
 const REACTIVE_SETTLE_MS = 250;
 const REACTIVE_TOOL_PARK_MS = 1_500;
 const REACTIVE_SLOW_TOOL_PARK_MS = 10_000;
 const REACTIVE_MAX_IDLE_MS = 10 * 60_000;
+// agy >= 1.5.9 sends no echo for a steer, but writes it to its transcript as
+// soon as it takes it; HAPI looks there while steers wait.
+const STEER_TRANSCRIPT_POLL_MS = 750;
 
 /** `always-proceed` stays in agy's default mode; HAPI answers its requests. */
 export function agyAcpModeForPermission(mode: PermissionMode | undefined): string {
@@ -95,15 +120,6 @@ export function agyAcpModeForPermission(mode: PermissionMode | undefined): strin
         case undefined:
             return 'default';
     }
-}
-
-function hasBillableAgyUsage(usage: UsageMessage): boolean {
-    return usage.inputTokens > 0
-        || usage.outputTokens > 0
-        || (usage.totalTokens ?? 0) > 0
-        || (usage.thoughtTokens ?? 0) > 0
-        || (usage.cacheReadTokens ?? 0) > 0
-        || (usage.cacheCreationTokens ?? 0) > 0;
 }
 
 /**
@@ -132,13 +148,33 @@ export function resolveAgyAcpModelId(
 // (cli/src/agent/generationClock.ts) is fed the same session updates and
 // permission waits it always was.
 
+function hasProcessedUsage(usage: UsageMessage): boolean {
+    return usage.inputTokens > 0
+        || usage.outputTokens > 0
+        || (usage.totalTokens ?? 0) > 0
+        || (usage.thoughtTokens ?? 0) > 0
+        || (usage.cacheReadTokens ?? 0) > 0
+        || (usage.cacheCreationTokens ?? 0) > 0;
+}
+
+function hasContextFields(usage: UsageMessage): boolean {
+    return usage.contextTokens !== undefined || usage.contextWindow !== undefined;
+}
+
+function hasContextUsage(usage: UsageMessage): boolean {
+    return typeof usage.contextTokens === 'number'
+        && Number.isFinite(usage.contextTokens)
+        && usage.contextTokens >= 0;
+}
+
 /** The turn's response-footer record; the web reads `provider: 'agy'` summaries. */
 export function agyRoundSummary(
     usage: UsageMessage,
     durationMs: number | null,
     model: string | null,
     generationMs: number | null = null,
-    numTurns: number | null = null
+    numTurns: number | null = null,
+    segments: RoundSegment[] | null = null
 ) {
     // Thinking is generated too, as in OpenCode's tok/s.
     const generatedTokens = usage.outputTokens + (usage.thoughtTokens ?? 0);
@@ -162,9 +198,49 @@ export function agyRoundSummary(
             // Model calls of this round alone (google-antigravity/antigravity-cli#1045):
             // a reactive wakeup emits its own summary and counts its own turns.
             ...(numTurns !== null && numTurns > 0 ? { num_turns: numTurns } : {}),
-            ...generation
+            ...generation,
+            ...(segments ? { segments } : {})
         }
     } as const;
+}
+
+/** One request of a turn: the prompt, or a steer that took the turn over. */
+export type AgyTurnRequest = {
+    steerLocalId: string | null;
+    answeredAt: number | null;
+    usage: UsageMessage | null;
+    /** Steers only: set once the steer counts as delivered. */
+    confirmed?: boolean;
+};
+
+/**
+ * A steer makes agy answer the request it interrupts with that request's own
+ * usage, so each answer closes one segment of the turn. Null for a turn that
+ * was not steered.
+ */
+export function agyRoundSegments(
+    sentAt: number | null,
+    requests: AgyTurnRequest[],
+    generation: Pick<GenerationClock, 'generationMs'>
+): RoundSegment[] | null {
+    if (sentAt === null || requests.length < 2) return null;
+    const segments: RoundSegment[] = [];
+    let startedAt = sentAt;
+    for (const { steerLocalId, answeredAt, usage } of requests) {
+        if (answeredAt === null || answeredAt < startedAt) return null;
+        const generatedTokens = usage ? usage.outputTokens + (usage.thoughtTokens ?? 0) : 0;
+        const generationMs = generation.generationMs(startedAt, answeredAt);
+        segments.push({
+            ...(steerLocalId !== null ? { steer_local_id: steerLocalId } : {}),
+            duration_ms: answeredAt - startedAt,
+            ...(usage ? { input_tokens: usage.inputTokens + (usage.cacheReadTokens ?? 0), output_tokens: generatedTokens } : {}),
+            ...(generationMs !== null && generationMs > 0 && generatedTokens > 0
+                ? { generation_ms: Math.round(generationMs), generation_output_tokens: generatedTokens }
+                : {})
+        });
+        startedAt = answeredAt;
+    }
+    return segments;
 }
 
 function backgroundTaskDescription(message: Extract<AgentMessage, { type: 'tool_call' }>): string {
@@ -181,22 +257,26 @@ function normalizeEcho(text: string): string {
     return text.replace(/\s+/g, ' ').trim();
 }
 
+/** agy's run_command: marked kind=execute, or carrying the command line in rawInput. */
+function isAgyRunCommandRequest(request: PermissionRequest): boolean {
+    // ACP kind is optional on permission requests, so a missing kind does not
+    // rule run_command out; its rawInput.CommandLine still identifies it.
+    if (request.kind === 'execute') return true;
+    const input = request.rawInput as { CommandLine?: unknown } | undefined;
+    return typeof input?.CommandLine === 'string';
+}
+
 /** agy's question tool; its permission request must reach the user. */
 export function isAgyQuestionRequest(request: PermissionRequest): boolean {
+    // run_command requests carry the command line as their title, so text
+    // like `grep -rn "ask_question" src` must not read as a question; agy
+    // marks those requests `execute` (never its question tool).
+    if (isAgyRunCommandRequest(request)) return false;
     const input = request.rawInput as { questions?: unknown } | undefined;
     return request.nativeName === 'ask_question'
         || Array.isArray(input?.questions)
         || (typeof input?.questions === 'string' && questionCardInputFromToolCall(input) !== null)
         || /\bask_question\b/.test(request.title ?? '');
-}
-
-function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
-    return Object.entries(config).map(([name, entry]) => ({
-        name,
-        command: entry.command,
-        args: entry.args,
-        env: []
-    }));
 }
 
 /** agy's ask_question tool call (titled "Run ask_question"), as the question card. */
@@ -229,6 +309,158 @@ function agyTurnConfigKey(mode: AgyMode): string {
     });
 }
 
+function normalizeTranscriptText(text: string): string {
+    return text.replace(/\r\n?/g, '\n').trim();
+}
+
+/** A steer's text as agy writes it into a transcript USER_INPUT step (no images). */
+function promptTextForTranscript(prompt: PromptContent[]): string {
+    return prompt
+        .filter((block): block is Extract<PromptContent, { type: 'text' }> => block.type === 'text')
+        .map((block) => normalizeTranscriptText(block.text))
+        .filter((part) => part.length > 0)
+        .join('\n\n');
+}
+
+const TRAILING_USER_INPUT_METADATA = /^(?:\s*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/\1>)*\s*$/;
+
+type ParsedAgyUserRequest =
+    | { kind: 'text'; text: string }
+    | { kind: 'empty' }
+    | { kind: 'invalid' };
+
+/**
+ * Extracts the user's text from a transcript USER_INPUT step, preserving
+ * literal `</USER_REQUEST>` tags inside the message by anchoring on the outer
+ * wrapper and trailing metadata tags. Distinguishes empty/image-only rows from
+ * malformed or ambiguous wrapper boundaries so malformed rows never confirm
+ * steers or establish a prompt boundary.
+ */
+function parseAgyUserRequest(content: unknown): ParsedAgyUserRequest {
+    if (content === undefined) return { kind: 'empty' };
+    if (typeof content !== 'string') return { kind: 'invalid' };
+    const trimmed = content.trim();
+    if (!trimmed) return { kind: 'empty' };
+    const openTag = '<USER_REQUEST>';
+    const closeTag = '</USER_REQUEST>';
+    if (!trimmed.startsWith(openTag)) {
+        if (trimmed.includes(openTag) || trimmed.includes(closeTag)) return { kind: 'invalid' };
+        if (TRAILING_USER_INPUT_METADATA.test(trimmed)) return { kind: 'empty' };
+        return { kind: 'text', text: normalizeTranscriptText(trimmed) };
+    }
+
+    const bodyStart = openTag.length;
+    const validEnds: number[] = [];
+    let searchFrom = bodyStart;
+    for (;;) {
+        const closeIdx = trimmed.indexOf(closeTag, searchFrom);
+        if (closeIdx < 0) break;
+        const suffix = trimmed.slice(closeIdx + closeTag.length);
+        if (
+            !suffix.includes(openTag)
+            && !suffix.includes(closeTag)
+            && TRAILING_USER_INPUT_METADATA.test(suffix)
+        ) {
+            validEnds.push(closeIdx);
+        }
+        searchFrom = closeIdx + closeTag.length;
+    }
+    if (validEnds.length !== 1) return { kind: 'invalid' };
+    const text = normalizeTranscriptText(trimmed.slice(bodyStart, validEnds[0]!));
+    return text.length > 0 ? { kind: 'text', text } : { kind: 'empty' };
+}
+
+function isTruncatedUserInputContent(step: { truncated_fields?: string[] }): boolean {
+    return Array.isArray(step.truncated_fields) && step.truncated_fields.includes('content');
+}
+
+type TranscriptPartitionResult =
+    | { kind: 'none' }
+    | { kind: 'ambiguous' }
+    | { kind: 'unique'; counts: Map<string, number> };
+
+const FOLDED_STEER_SEPARATOR = /^[ \t]*\n[ \t]*\n[ \t]*/;
+const MAX_PARTITION_VISITS = 10_000;
+
+/**
+ * Splits a transcript USER_INPUT request into whole steer texts separated by
+ * blank lines. Returns `'unique'` only when every complete partitioning yields
+ * the same multiset of steer texts, preventing partial matches across folded
+ * steer boundaries or ambiguous splits.
+ */
+function partitionTranscriptRequest(
+    request: string,
+    availableByText: ReadonlyMap<string, number>
+): TranscriptPartitionResult {
+    if (!request || availableByText.size === 0) return { kind: 'none' };
+    const candidates = [...availableByText.keys()].filter((text) => text.length > 0 && request.includes(text));
+    if (candidates.length === 0) return { kind: 'none' };
+
+    const remaining = new Map<string, number>();
+    for (const text of candidates) {
+        const count = availableByText.get(text) ?? 0;
+        if (count > 0) remaining.set(text, count);
+    }
+    if (remaining.size === 0) return { kind: 'none' };
+
+    const chosen = new Map<string, number>();
+    let uniqueKey: string | null = null;
+    let uniqueCounts: Map<string, number> | null = null;
+    let ambiguous = false;
+    let visits = 0;
+
+    const search = (offset: number): void => {
+        if (ambiguous) return;
+        visits += 1;
+        if (visits > MAX_PARTITION_VISITS) {
+            ambiguous = true;
+            return;
+        }
+        if (offset === request.length) {
+            const key = [...chosen.entries()]
+                .filter(([, count]) => count > 0)
+                .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+                .map(([text, count]) => `${count}:${text.length}:${text}`)
+                .join('\0');
+            if (uniqueKey === null) {
+                uniqueKey = key;
+                uniqueCounts = new Map([...chosen.entries()].filter(([, count]) => count > 0));
+            } else if (uniqueKey !== key) {
+                ambiguous = true;
+            }
+            return;
+        }
+
+        for (const text of candidates) {
+            const left = remaining.get(text) ?? 0;
+            if (left <= 0 || !request.startsWith(text, offset)) continue;
+            const end = offset + text.length;
+            let nextOffset = -1;
+            if (end === request.length) {
+                nextOffset = end;
+            } else {
+                const sep = FOLDED_STEER_SEPARATOR.exec(request.slice(end));
+                if (sep) nextOffset = end + sep[0].length;
+            }
+            if (nextOffset < 0) continue;
+
+            remaining.set(text, left - 1);
+            chosen.set(text, (chosen.get(text) ?? 0) + 1);
+            search(nextOffset);
+            const after = (chosen.get(text) ?? 1) - 1;
+            if (after === 0) chosen.delete(text);
+            else chosen.set(text, after);
+            remaining.set(text, left);
+            if (ambiguous) return;
+        }
+    };
+
+    search(0);
+    if (ambiguous) return { kind: 'ambiguous' };
+    if (uniqueCounts) return { kind: 'unique', counts: uniqueCounts };
+    return { kind: 'none' };
+}
+
 function promptTextForEcho(prompt: PromptContent[]): string {
     return prompt
         .map((block) => block.type === 'text'
@@ -254,6 +486,9 @@ type AgyTurn = {
     // Display text per open run_command (the command line agy was given), for
     // the hub's background-task indicator.
     bgTaskDescriptions: Map<string, string>;
+    // Exact `nativeArgs.CommandLine` per open run_command (absent if not provided),
+    // used to disambiguate transcript task matching when command ordinals shift.
+    bgCommandLines: Map<string, string>;
     // All `run_command` call IDs seen in this turn in arrival order, kept even
     // if an earlier command completes during a steer so call ordinals stay 1:1
     // with transcript `PLANNER_RESPONSE.tool_calls` entries.
@@ -277,8 +512,14 @@ type AgyTurn = {
     numTurns: number | undefined;
     transcriptNumTurns: number | undefined;
     usage: UsageMessage | null;
+    // The prompt first, then each steer agy took, in order.
+    requests: AgyTurnRequest[];
     // Any agent output proves agy accepted the prompt.
     sawActivity: boolean;
+    // HAPI ended the turn because agy never answered its finished prompt.
+    stalled: boolean;
+    // Whether wakeups were rendered live when HAPI ended it; the stopped backend cannot tell anymore.
+    stalledLive: boolean;
     acknowledge: () => void;
     steers: Promise<void>[];
     // Steers agy may have taken; one put back in the queue no longer counts.
@@ -289,9 +530,46 @@ type AgyTurn = {
     steerAnswers: Promise<void>[];
     // agy echoes the prompt first, and that echo may contain a steer's text.
     promptEcho: { text: string; echo: string; done: boolean };
-    unechoedSteers: Array<{ text: string; echo: string; accept: () => void }>;
+    // Normalized transcript text of this turn's own prompt (for skipping its USER_INPUT row).
+    promptTranscriptText: string;
+    // Steers whose echo or transcript row may still come. A confirmed steer
+    // stays until both came, so its own late echo or row is not taken for
+    // another steer with the same text.
+    steerSignals: Array<{
+        text: string;
+        echo: string;
+        accept: () => void;
+        // Text to find in agy's transcript ('' for image-only steers) and the
+        // last verified transcript step before the steer was sent (null when
+        // the transcript was unavailable at dispatch).
+        transcriptText: string;
+        afterStepIndex: number | null;
+        echoed: boolean;
+        recorded: boolean;
+        cancelled: boolean;
+    }>;
+    // Transcript step before this turn's prompt was sent (null until verified),
+    // the last contiguous step checked for steers, the verified step_index of
+    // this turn's own prompt row once observed, whether agy explicitly refused
+    // the main prompt before recording it, already-ingested user steps, and
+    // rows awaiting attribution.
+    promptAfterStepIndex: number | null;
+    steerTranscriptCursor: number;
+    promptStepIndex: number | null;
+    ambiguousPromptStepIndex: number | null;
+    promptRefused: boolean;
+    ingestedUserStepIndices: Set<number>;
+    observedPostPromptEmptyStepIndices: number[];
+    pendingSteerTranscriptRows: Array<{
+        stepIndex: number;
+        rawText: string;
+        demands: Map<string, number> | null;
+    }>;
+    steerTranscriptTimer: ReturnType<typeof setInterval> | null;
     // Steers agy answered without an echo; settled when the turn ends.
     answeredSteers: Array<{ accept: () => void; hold: () => void }>;
+    // Steers cancelled before turn settlement; held after final transcript reconciliation.
+    cancelledSteers: Array<() => void>;
     abandonSteers: Array<() => void>;
     releaseSteerWait: () => void;
     steerWaitReleased: Promise<void>;
@@ -307,13 +585,14 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private readonly buildMcpBridge: typeof buildHapiMcpBridge;
     private readonly steerCancelGraceMs: number;
     private readonly cancelHardStopMs: number;
-    private readonly killSettleMs: number;
+    private readonly stalledTurnMs: number;
+    private readonly killSettleMs?: number;
     private readonly brainDir: string;
     private readonly reactivePollMs: number;
     private readonly reactiveTimings: AgyReactiveTimingConfig;
     private happyServer: HapiMcpBridge['server'] | null = null;
     private acpMcpServers: McpServerStdio[] = [];
-    private hapiMcpTools: readonly HapiMcpToolName[] = AGY_SAFE_HAPI_MCP_TOOLS;
+    private hapiMcpTools: readonly HapiMcpToolName[] | null = null;
     private sessionApprovals = new Set<string>();
     private titleSync: AcpSessionTitleController | null = null;
     private turnSettled: Promise<void> | null = null;
@@ -329,6 +608,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     // Live ACP completions held while multiple compatible synthetic commands
     // remain open with incomplete `SYSTEM_MESSAGE` persistence.
     private readonly retainedAmbiguousCompletions: Array<{
+        turnEndedAt?: number;
+        streamedTexts?: ReadonlySet<string>;
         turnStartStepIndex: number;
         callMessage?: Extract<AgentMessage, { type: 'tool_call' }>;
         resultMessage: Extract<AgentMessage, { type: 'tool_result' }>;
@@ -336,6 +617,18 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     }> = [];
     // Background `run_command` entries awaiting completion across turns.
     private readonly backgroundCommands: AgyOpenBackgroundCommand[] = [];
+    // Synthetic wakeup `run_command` entries settled from `transcript.jsonl`
+    // while `agy acp`'s cursor was not yet advanced (e.g. `timed_out`), kept
+    // until cursor sync or prompt replay so live ACP replay aliases to the
+    // original `agy-wakeup-*` card instead of opening a duplicate card.
+    private readonly settledSyntheticCommands: AgyOpenBackgroundCommand[] = [];
+    // Wakeup task IDs already settled during `timed_out`, so a later completed
+    // wakeup replay over the same unadvanced transcript slice skips re-creating
+    // their `tool_call` / `tool_result` cards.
+    private readonly settledReplayTaskIds = new Set<string>();
+    // `SYSTEM_MESSAGE` step_index values whose compact row was truncated at timeout
+    // or turn end and await `transcript_full.jsonl` on the same step_index.
+    private readonly deferredTruncatedSystemSteps = new Set<number>();
     // The hub's background-task indicator state: the commands agy left
     // running, keyed by ACP call id, mirrored to the hub as a full
     // system/background_tasks_changed snapshot on every membership change.
@@ -343,6 +636,17 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private lastBgSnapshotIds: string[] = [];
     private acpSessionId: string | null = null;
     private lastTranscriptStepIndex = -1;
+    // User-input rows from completed turns in this session that had not yet
+    // appeared in transcript.jsonl when the turn ended, each tagged with its
+    // verified pre-dispatch transcript boundary (or null when unreadable) so a
+    // historical row after read recovery can never clear a later turn's entry.
+    private priorTurnUnseenEntries: Array<{
+        text: string | null;
+        afterStepIndex: number | null;
+    }> = [];
+    private readonly priorTurnTruncatedStepIndices = new Set<number>();
+    private readonly priorTurnIngestedStepIndices = new Set<number>();
+    private lastUnseenScanStepIndex = -1;
     // Latest step_index seen when an unfinished wakeup hit `maxIdleMs`, so
     // tracking resumes as soon as late output appends a newer step.
     private pausedWakeupStepIndex: number | null = null;
@@ -364,6 +668,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     /** agy's own model at session start; the target of the "Default" selection. */
     private defaultModelId: string | null = null;
     private currentModelId: string | null = null;
+    private lastContextUsage: { contextTokens: number; contextWindow: number | undefined; model: string | null } | null = null;
+    private messagesSinceContextUsage = 0;
     private turnPermissionMode: PermissionMode | undefined = undefined;
     private turn: AgyTurn | null = null;
     // The turn whose handler still receives live wakeup updates between prompts.
@@ -383,13 +689,13 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private hasReceivedAvailableCommands = false;
     private cachedAvailableCommands: AcpAvailableCommand[] = [];
     private readonly availableCommandsWaiters: Array<() => void> = [];
-    private lastContextUsageKey: string | null = null;
 
     constructor(session: AgySession, opts: {
         createBackend?: () => AcpSdkBackend;
         buildMcpBridge?: typeof buildHapiMcpBridge;
         steerCancelGraceMs?: number;
         cancelHardStopMs?: number;
+        stalledTurnMs?: number;
         killSettleMs?: number;
         brainDir?: string;
         reactivePollMs?: number;
@@ -404,7 +710,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.buildMcpBridge = opts.buildMcpBridge ?? buildHapiMcpBridge;
         this.steerCancelGraceMs = opts.steerCancelGraceMs ?? STEER_CANCEL_GRACE_MS;
         this.cancelHardStopMs = opts.cancelHardStopMs ?? CANCEL_HARD_STOP_MS;
-        this.killSettleMs = opts.killSettleMs ?? KILL_SETTLE_MS;
+        this.stalledTurnMs = opts.stalledTurnMs ?? STALLED_TURN_MS;
+        this.killSettleMs = opts.killSettleMs;
         this.brainDir = opts.brainDir ?? defaultAgyBrainDir();
         this.reactivePollMs = opts.reactivePollMs ?? REACTIVE_POLL_MS;
         this.reactiveTimings = {
@@ -446,18 +753,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             RPC_METHODS.ListSlashCommands,
             async () => await this.handleListSlashCommands()
         );
-        const titleSync = createAcpSessionTitleSync(session.client);
-        this.titleSync = titleSync;
-        this.hapiMcpTools = getAgyHapiMcpTools();
-        const { server: happyServer, mcpServers } = await this.buildMcpBridge(session.client, {
-            onChangeTitle: () => titleSync.markManualTitle(),
-            workingDirectory: session.path,
-            skillLookup: { workingDirectory: session.path, flavor: 'agy' },
-            enabledTools: this.hapiMcpTools
-        });
-        this.happyServer = happyServer;
-        this.acpMcpServers = toAcpMcpServers(mcpServers);
-        if (this.shouldExit) return;
+        this.titleSync = createAcpSessionTitleSync(session.client);
         // Registered before the start: a session that waits for the agy sign-in
         // must still answer Stop.
         this.setupAbortHandlers(session.client.rpcHandlerManager, {
@@ -546,15 +842,24 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         }
     }
 
-    private syncTranscriptCursor(): void {
+    private syncTranscriptCursor(retainReplay = false): void {
         const acpSessionId = this.acpSessionId;
         if (!acpSessionId) return;
         this.reconcileRetainedAmbiguousCompletions(null);
-        this.advanceCursorFromLastTurnState();
+        this.advanceCursorFromLastTurnState(undefined, retainReplay);
         this.lastTurnTranscriptState = null;
+        const prevCursor = this.lastTranscriptStepIndex;
         const latest = readLatestAgyTranscriptStepIndex(this.brainDir, acpSessionId);
-        if (latest > this.lastTranscriptStepIndex) {
+        if (latest > prevCursor) {
             this.lastTranscriptStepIndex = latest;
+            if (prevCursor >= 0 && this.backgroundCommands.length > 0) {
+                // A full row arriving between these reads is either settled below or queued for retry.
+                this.recordDeferredTruncatedSystemSteps(
+                    readAgyTranscriptStepsAfter(this.brainDir, acpSessionId, prevCursor)
+                        .filter((step) => step.step_index <= latest)
+                );
+                this.settleTranscriptBackgroundCommands(latest, retainReplay);
+            }
         }
         this.pausedWakeupStepIndex = null;
     }
@@ -573,7 +878,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.pausedWakeupStepIndex = null;
     }
 
-    private advanceCursorFromLastTurnState(turn?: AgyTurn): number | null {
+    private advanceCursorFromLastTurnState(turn?: AgyTurn, retainReplay = false): number | null {
         const acpSessionId = this.acpSessionId;
         const state = this.lastTurnTranscriptState;
         if (!acpSessionId || !state) return null;
@@ -583,8 +888,19 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             state.turnStartStepIndex,
             state.streamedTextCounts
         );
-        if (nextCursor > this.lastTranscriptStepIndex) {
+        const prevCursor = this.lastTranscriptStepIndex;
+        if (nextCursor > prevCursor) {
             this.lastTranscriptStepIndex = nextCursor;
+            // Reconcile any late-flushed completion or kill records now inside
+            // the newly consumed range before the idle wakeup watcher skips them.
+            if (!turn && this.backgroundCommands.length > 0) {
+                this.settleTranscriptBackgroundCommands(this.lastTranscriptStepIndex, retainReplay);
+            }
+            if (this.backgroundCommands.length > 0) {
+                this.recordDeferredTruncatedSystemSteps(
+                    stepsAfterStart.filter((step) => step.step_index <= nextCursor)
+                );
+            }
         }
         if (turn) {
             // Round footer turn count (google-antigravity/antigravity-cli#1045):
@@ -609,6 +925,50 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         return nextCursor;
     }
 
+    private recordDeferredTruncatedSystemSteps(steps: AgyTranscriptStep[]): void {
+        if (this.backgroundCommands.length === 0) {
+            this.deferredTruncatedSystemSteps.clear();
+            return;
+        }
+        for (const step of steps) {
+            if (step.source === 'SYSTEM' && step.type === 'SYSTEM_MESSAGE') {
+                if (isAgyStepContentTruncated(step)) {
+                    this.deferredTruncatedSystemSteps.add(step.step_index);
+                } else {
+                    this.deferredTruncatedSystemSteps.delete(step.step_index);
+                }
+            }
+        }
+    }
+
+    private reconcileDeferredTruncatedSystemSteps(): void {
+        if (!this.acpSessionId || this.deferredTruncatedSystemSteps.size === 0) return;
+        if (this.backgroundCommands.length === 0) {
+            this.deferredTruncatedSystemSteps.clear();
+            return;
+        }
+        const minDeferred = Math.min(...this.deferredTruncatedSystemSteps);
+        const steps = readAgyTranscriptStepsAfter(this.brainDir, this.acpSessionId, Math.max(-1, minDeferred - 1));
+        let resolvedAny = false;
+        let maxResolvedStep = -1;
+        for (const step of steps) {
+            if (!this.deferredTruncatedSystemSteps.has(step.step_index)) continue;
+            if (isAgyStepContentTruncated(step)) continue;
+            this.deferredTruncatedSystemSteps.delete(step.step_index);
+            resolvedAny = true;
+            if (step.step_index > maxResolvedStep) maxResolvedStep = step.step_index;
+        }
+        if (resolvedAny) {
+            const limit = this.pausedWakeupStepIndex !== null
+                ? Math.max(this.pausedWakeupStepIndex, maxResolvedStep)
+                : Math.max(this.lastTranscriptStepIndex, maxResolvedStep);
+            this.settleTranscriptBackgroundCommands(limit, this.pausedWakeupStepIndex !== null);
+            if (this.backgroundCommands.length === 0) {
+                this.deferredTruncatedSystemSteps.clear();
+            }
+        }
+    }
+
     private hasPendingReactiveWakeup(): boolean {
         const acpSessionId = this.acpSessionId;
         if (!acpSessionId || this.backendLost || !this.backend?.isTransportAlive()) return false;
@@ -616,6 +976,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             this.reconcileRetainedAmbiguousCompletions(null);
         }
         this.advanceCursorFromLastTurnState();
+        this.reconcileDeferredTruncatedSystemSteps();
         const steps = readAgyTranscriptStepsAfter(this.brainDir, acpSessionId, this.lastTranscriptStepIndex);
         if (steps.length === 0) return false;
         if (!steps.some((step) => step.source === 'SYSTEM' && step.type === 'SYSTEM_MESSAGE')) {
@@ -704,7 +1065,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         const checkWakeup = (verifyIdentity = false) => {
             if (wakeupTriggered || waitController.signal.aborted || this.shouldExit || queue.size() > 0) return;
             tryAttachWatcher(verifyIdentity);
-            armPoll(watchRef.current ? 30_000 : this.reactivePollMs);
+            armPoll(watchRef.current && this.deferredTruncatedSystemSteps.size === 0 && this.retainedAmbiguousCompletions.length === 0 ? 30_000 : this.reactivePollMs);
             if (this.hasPendingReactiveWakeup()) {
                 wakeupTriggered = true;
                 waitController.abort();
@@ -758,6 +1119,32 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         });
     }
 
+    /**
+     * Built after `initialize` so the tool list matches the runtime that will
+     * run the calls. A relaunched backend reuses the bridge only when its
+     * version selects the same tools; agy can change version mid-session.
+     */
+    private async ensureMcpBridge(backend: AcpSdkBackend): Promise<void> {
+        const enabledTools = agyHapiMcpToolsFor(backend.getAgentVersion());
+        if (this.happyServer && this.hapiMcpTools === enabledTools) return;
+        this.stopMcpBridge();
+        this.hapiMcpTools = null;
+        this.acpMcpServers = [];
+        const session = this.session;
+        const titleSync = this.titleSync;
+        const { server, mcpServers } = await this.buildMcpBridge(session.client, {
+            onChangeTitle: () => titleSync?.markManualTitle(),
+            workingDirectory: session.path,
+            skillLookup: { workingDirectory: session.path, flavor: 'agy' },
+            enabledTools
+        });
+        this.hapiMcpTools = enabledTools;
+        this.happyServer = server;
+        this.acpMcpServers = toAcpMcpServers(mcpServers);
+        // A kill during the build already ran its unpublish.
+        if (this.shouldExit) this.stopMcpBridge();
+    }
+
     private sessionMetaForBackend(backend: AcpSdkBackend): Record<string, unknown> | undefined {
         if (backend.supportsAntigravitySystemPromptAppend?.() !== true) {
             return undefined;
@@ -765,7 +1152,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         return {
             antigravity: {
                 systemPrompt: {
-                    append: getAgySystemPromptAppend(this.hapiMcpTools)
+                    append: getAgySystemPromptAppend(this.hapiMcpTools ?? AGY_SAFE_HAPI_MCP_TOOLS)
                 },
                 ...(this.acpMcpServers.some((server) => server.name === 'hapi')
                     ? { eagerMcpServers: ['hapi'] }
@@ -794,6 +1181,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             });
             const reported = backend.getSessionModelsMetadata(acpSessionId)?.currentModelId ?? null;
             if (reported) this.currentModelId = reported;
+            if (this.retainedAmbiguousCompletions.length === 0) {
+                this.settledSyntheticCommands.length = 0;
+            }
         } catch (error) {
             logger.debug('[agy-acp] session/resume cursor sync failed', error);
             if (isAcpIndeterminateError(error)) {
@@ -897,7 +1287,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     const live = this.usesLiveWakeupRendering();
                     // The live stream already rendered this wakeup: settle it before the
                     // transcript conversion would mirror its commands as synthetic ones.
-                    if (live) await this.settleLiveWakeup();
+                    if (live) await this.settleLiveWakeup(inspection.steps);
                     resolveAgyBackgroundTaskIds(
                         this.brainDir,
                         acpSessionId,
@@ -905,26 +1295,67 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                         wakeupFirstStepIndex !== undefined ? wakeupFirstStepIndex - 1 : undefined
                     );
                     this.reconcileRetainedAmbiguousCompletions(null);
+                    const priorCallIds = new Set(this.backgroundCommands.map((entry) => entry.callId));
                     // Live agy completes commands by call id: the conversion may settle
-                    // tracked ones but must not mirror the wakeup's own as synthetic.
-                    const renderedFromTranscript = new Map(
-                        this.backgroundCommands.filter((e) => e.synthetic).map((e) => [e.callId, e.taskId] as const)
+                    // previously tracked commands (both synthetic and ACP-rendered) that
+                    // stayed open after the live buffer flushed, without mirroring the
+                    // wakeup's own new commands as synthetic cards.
+                    const openBeforeConversion = new Map(
+                        this.backgroundCommands.map((entry) => [entry.callId, entry.taskId] as const)
                     );
                     const tracked = live ? [...this.backgroundCommands] : this.backgroundCommands;
-                    const converted = convertAgyReactiveSteps(acpSessionId, inspection.steps, tracked);
-                    if (live) this.backgroundCommands.splice(0, Infinity, ...this.backgroundCommands.filter((entry) => tracked.includes(entry)));
-                    if (!this.backgroundCommands.some((entry) => entry.synthetic)) {
+                    const converted = convertAgyReactiveSteps(
+                        acpSessionId,
+                        inspection.steps,
+                        tracked,
+                        this.settledReplayTaskIds
+                    );
+                    if (live) {
+                        this.backgroundCommands.splice(
+                            0,
+                            Infinity,
+                            ...this.backgroundCommands.filter((entry) => tracked.includes(entry))
+                        );
+                    }
+                    this.recordDeferredTruncatedSystemSteps(inspection.steps);
+                    if (this.settledReplayTaskIds.size > 0) {
+                        const killedInSlice = extractKilledBackgroundTasks(inspection.steps);
+                        for (const step of inspection.steps) {
+                            const startedTaskId = extractAgyBackgroundTaskId(step.content);
+                            if (startedTaskId) {
+                                this.settledReplayTaskIds.delete(startedTaskId);
+                            }
+                            if (step.source === 'SYSTEM' && step.type === 'SYSTEM_MESSAGE' && !isAgyStepContentTruncated(step)) {
+                                for (const completed of parseCompletedBackgroundTasks(step.content, acpSessionId)) {
+                                    this.settledReplayTaskIds.delete(completed.taskId);
+                                }
+                            }
+                        }
+                        for (const killedId of killedInSlice) {
+                            for (const taskId of [...this.settledReplayTaskIds]) {
+                                if (matchesBackgroundTaskId(killedId, taskId)) {
+                                    this.settledReplayTaskIds.delete(taskId);
+                                }
+                            }
+                        }
+                    }
+                    if (!this.backgroundCommands.some((entry) => entry.synthetic) && this.settledSyntheticCommands.length === 0) {
                         this.retainedAmbiguousCompletions.length = 0;
                     }
                     if (!live) await this.advanceBackendCursor();
                     for (const msg of converted.messages) {
-                        // Live mode forwards only the end of a card the transcript rendered.
-                        if (!live || (msg.type === 'tool_result' && renderedFromTranscript.has(msg.id))) {
-                            if (live && msg.type === 'tool_result') this.noteSettledFromTranscript(renderedFromTranscript.get(msg.id));
+                        // Live mode forwards only the terminal result of a card that was already tracked open.
+                        if (!live || (msg.type === 'tool_result' && openBeforeConversion.has(msg.id))) {
+                            if (live && msg.type === 'tool_result') {
+                                this.noteSettledFromTranscript(openBeforeConversion.get(msg.id));
+                                if (!this.nativeToolNames.has(msg.id)) {
+                                    this.nativeToolNames.set(msg.id, 'run_command');
+                                }
+                            }
                             this.forwardAgentMessage(this.showQuestionCard(msg));
                         }
                     }
-                    this.registerTranscriptBackgroundTasks();
+                    this.registerTranscriptBackgroundTasks(priorCallIds);
                     this.retireSettledBackgroundTasks();
                     if (converted.usage) {
                         const wakeupNumTurns = inspection.steps.filter((step) =>
@@ -946,6 +1377,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     // late output under the same `SYSTEM_MESSAGE` still wakes HAPI.
                     this.pausedWakeupStepIndex = inspection.latestStepIndex;
                     if (this.usesLiveWakeupRendering()) await this.backend?.flushPendingMessageBuffers();
+                    this.reconcileRetainedAmbiguousCompletions(null);
+                    this.settleTranscriptBackgroundCommands(inspection.latestStepIndex, true);
+                    this.recordDeferredTruncatedSystemSteps(inspection.steps);
                     session.onThinkingChange(false);
                     if (session.queue.size() === 0 && !this.shouldExit) {
                         session.sendSessionEvent({ type: 'ready' });
@@ -1061,6 +1495,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         if (this.shouldExit || signal.aborted) {
             throw new Error('ACP start aborted');
         }
+        await chooseAgyTokenStorage(signal).catch((error) => {
+            logger.debug('[agy-acp] Failed to choose the agy token storage', error);
+        });
+        if (this.shouldExit || signal.aborted) {
+            throw new Error('ACP start aborted');
+        }
         const session = this.session;
         const backend = this.createBackend();
         this.backend = backend;
@@ -1075,7 +1515,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             let startupContextUsage: UsageMessage | null = null;
             let sessionBound = false;
             backend.setUsageUpdateListener?.((message) => {
-                if (message.type !== 'usage') return;
+                if (this.backend !== backend || message.type !== 'usage') return;
                 if (sessionBound) this.forwardContextUsage(message);
                 else startupContextUsage = message;
             });
@@ -1087,6 +1527,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             });
 
             await backend.initialize();
+            if (this.shouldExit || signal.aborted) {
+                throw new Error('ACP start aborted');
+            }
+            await this.ensureMcpBridge(backend);
             if (this.shouldExit || signal.aborted) {
                 throw new Error('ACP start aborted');
             }
@@ -1131,9 +1575,13 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     throw new Error('ACP start aborted');
                 }
                 this.backgroundCommands.length = 0;
+                this.settledSyntheticCommands.length = 0;
+                this.settledReplayTaskIds.clear();
+                this.deferredTruncatedSystemSteps.clear();
                 this.retainedAmbiguousCompletions.length = 0;
                 this.nativeToolNames.clear();
                 this.syntheticCallAliases.clear();
+                this.clearBackgroundTasksSnapshot();
                 this.settledFromTranscript.length = 0;
                 this.stoppedWakeupCallIds.clear();
             }
@@ -1141,9 +1589,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (!resumedSameConversation) this.sessionApprovals = new Set();
             if (this.acpSessionId !== acpSessionId) {
                 this.lastTranscriptStepIndex = -1;
+                this.clearPriorTurnUnseenState();
+                this.lastUnseenScanStepIndex = -1;
                 this.pausedWakeupStepIndex = null;
                 this.lastTurnTranscriptState = null;
-                this.lastContextUsageKey = null;
+                this.lastContextUsage = null;
+                this.messagesSinceContextUsage = 0;
             }
             this.acpSessionId = acpSessionId;
             const reported = backend.getSessionModelsMetadata(acpSessionId)?.currentModelId ?? null;
@@ -1171,6 +1622,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 if (existingTitle) applyAgySessionTitleFallback(session.client, existingTitle);
             }
 
+            if (reported) session.adoptReportedModel(reported);
+
             this.permissionHandler = new AcpPermissionHandler(
                 session.client,
                 backend,
@@ -1185,7 +1638,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                         granted: this.sessionApprovals,
                         nativeOptionId: 'allow_conversation',
                         keyFor: (request) => request.sessionId === acpSessionId
-                            ? agySessionApprovalKey(request, this.hapiMcpTools, session.path, this.nativeToolNames.get(request.toolCallId))
+                            ? agySessionApprovalKey(request, this.hapiMcpTools ?? AGY_SAFE_HAPI_MCP_TOOLS, session.path, this.nativeToolNames.get(request.toolCallId))
                             : null
                     },
                     resolveAutoApproval: (request, mode) =>
@@ -1349,6 +1802,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             generation: new GenerationClock(),
             openCommands: new Set(),
             bgTaskDescriptions: new Map(),
+            bgCommandLines: new Map(),
             commandCallIds: [],
             commandArrivalOrder: [],
             priorBackgroundCallIds: new Set(this.backgroundCommands.map((entry) => entry.callId)),
@@ -1359,7 +1813,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             numTurns: undefined,
             transcriptNumTurns: undefined,
             usage: null,
+            requests: [{ steerLocalId: null, answeredAt: null, usage: null }],
             sawActivity: false,
+            stalled: false,
+            stalledLive: false,
             // AgySession does not acknowledge on dequeue so startup failures
             // leave messages queued. A prompt counts as delivered once
             // `session/prompt` is dispatched (agy 1.5.11 suppresses
@@ -1376,8 +1833,19 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             answerMain,
             steerAnswers: [],
             promptEcho: { text: normalizeEcho(message), echo: '', done: false },
-            unechoedSteers: [],
+            promptTranscriptText: normalizeTranscriptText(message),
+            steerSignals: [],
+            promptAfterStepIndex: null,
+            steerTranscriptCursor: -1,
+            promptStepIndex: null,
+            ambiguousPromptStepIndex: null,
+            promptRefused: false,
+            ingestedUserStepIndices: new Set(),
+            observedPostPromptEmptyStepIndices: [],
+            pendingSteerTranscriptRows: [],
+            steerTranscriptTimer: null,
             answeredSteers: [],
+            cancelledSteers: [],
             abandonSteers: [],
             releaseSteerWait,
             steerWaitReleased
@@ -1440,8 +1908,16 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             const live = this.usesLiveWakeupRendering();
             const beginWindow = async (): Promise<void> => {
                 const preSyncStepIndex = this.lastTranscriptStepIndex;
-                this.syncTranscriptCursor();
+                this.syncTranscriptCursor(!relaunched);
                 turnStartStepIndex = this.lastTranscriptStepIndex;
+                const freshBoundary = readFreshAgyTranscriptLatestStepIndex(this.brainDir, acpSessionId);
+                try {
+                    this.reconcilePriorUnseenBeforeTurn(acpSessionId, freshBoundary);
+                } catch (error) {
+                    logger.debug('[agy-acp] pre-turn unseen user-row scan failed', error);
+                }
+                turn.promptAfterStepIndex = freshBoundary;
+                if (freshBoundary !== null) this.watchSteerTranscript(turn);
                 commandWindowAfterStepIndex = turnStartStepIndex;
                 const baseAfterStep = Math.min(
                     opts.replayAfterStepIndex ?? preSyncStepIndex,
@@ -1480,6 +1956,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 }
             });
             turn.promptEcho.text = normalizeEcho(promptTextForEcho(prompt));
+            turn.promptTranscriptText = promptTextForTranscript(prompt);
             if (turn.aborted) {
                 restoreIfUserTurn();
                 return;
@@ -1489,6 +1966,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 this.messageBuffer.addMessage(message, 'user');
             }
             session.client.updateAgentState((state) => ({ ...state, steeringActive: true }));
+            // A wakeup reattach has no user input of its own to tie a reply to.
+            const stopStallWatch = internalWakeup ? () => {} : this.watchStalledTurn(turn, backend, acpSessionId);
             try {
                 await backend.prompt(acpSessionId, prompt, (update) => this.handleTurnUpdate(turn, update), {
                     ...(live ? { beforeHandlerSwap: beginWindow } : {}),
@@ -1502,7 +1981,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                             if (!turn.aborted) turn.acknowledge();
                         },
                         onAnswered: () => {
+                            stopStallWatch();
                             turn.answeredAt = Date.now();
+                            turn.requests[0]!.answeredAt = turn.answeredAt;
                             turn.answerMain();
                         }
                     }
@@ -1516,23 +1997,48 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 }
             } catch (error) {
                 logger.warn('[agy-acp] prompt failed', error);
-                if (isAcpIndeterminateError(error)) this.backendLost = true;
-                if (!turn.aborted) {
+                if (isAcpIndeterminateError(error)) {
+                    this.backendLost = true;
+                } else if (
+                    !turn.aborted
+                    && !turn.stalled
+                    && !turn.sawActivity
+                    && turn.steersTaken === 0
+                    && turn.promptEcho.echo.length === 0
+                ) {
+                    // Explicit JSON-RPC refusal before any echo, output, or
+                    // steer: agy never recorded this prompt in its transcript.
+                    turn.promptRefused = true;
+                }
+                if (!turn.aborted && !turn.stalled) {
                     this.reportTurnError(`Antigravity prompt failed: ${errorMessage(error)}`);
                 }
-                if (!turn.sawActivity && turn.steersTaken === 0) restoreIfUserTurn();
+                // The transcript shows that agy finished a stalled prompt.
+                if (!turn.sawActivity && turn.steersTaken === 0 && !turn.stalled) restoreIfUserTurn();
                 else turn.acknowledge();
+            } finally {
+                stopStallWatch();
             }
             // A steer makes agy answer the request it interrupts right away
             // (end_turn) while the turn goes on under the steer, so the turn
             // ends only when every open request has settled. Steers sent
             // during this wait extend it.
             await this.waitForSteers(turn);
-            this.flushDeferredLiveCommandCalls(turn);
-            if (!turn.aborted && !this.backendLost) {
+            this.flushDeferredLiveCommandCalls(turn, true);
+            // A stalled turn finished in the transcript, so it is reconciled like an answered one.
+            const finished = !turn.aborted && (!this.backendLost || turn.stalled);
+            if (finished) {
                 this.syncTurnTranscriptCursor(turn, turnStartStepIndex, internalWakeup ? commandWindowAfterStepIndex : undefined);
             }
             this.closeBackgroundCommands(turn, commandWindowAfterStepIndex, false, internalWakeup);
+            if (finished) {
+                this.reconcileRetainedAmbiguousCompletions(turn, true);
+                // No idle watcher runs after a stalled turn, so also settle what ended after its first reply.
+                this.settleTranscriptBackgroundCommands(turn.stalled ? undefined : this.lastTranscriptStepIndex, turn.stalled);
+                if (this.retainedAmbiguousCompletions.length === 0) {
+                    this.settledSyntheticCommands.length = 0;
+                }
+            }
         } finally {
             if (turn.aborted) {
                 // The stopped activity ends here: discard its late starts before ready.
@@ -1543,6 +2049,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             // After a Stop or a lost agy process, agy may have dropped a steer
             // it had not echoed yet.
             const endedCleanly = !turn.aborted && !this.backendLost;
+            this.stopSteerTranscriptWatch(turn);
+            this.reconcileSteerTranscriptSafely(turn);
+            this.recordUnseenTurnUserRowsSafely(turn);
+            for (const hold of turn.cancelledSteers) {
+                hold();
+            }
             for (const steer of turn.answeredSteers) {
                 if (endedCleanly) steer.accept();
                 else steer.hold();
@@ -1551,9 +2063,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (this.turn === turn) this.turn = null;
             session.client.updateAgentState((state) => ({ ...state, steeringActive: false }));
             this.turnPermissionMode = undefined;
-            // agy's usage adds up every model call of a request, so it is not a
-            // context size: it goes to the response footer, not the context
-            // indicator (no token_count).
+            // agy's processed turn usage adds up every model call of a request,
+            // so it goes to the response footer; ACP context snapshots are
+            // forwarded separately as zero-token `token_count` events.
             if (turn.usage) {
                 // agy's own time: HAPI's waits before sending and for late
                 // output are not part of it.
@@ -1561,7 +2073,27 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     ? Math.max(0, turn.answeredAt - turn.sentAt)
                     : null;
                 const generationMs = turn.generation.generationMs(turn.sentAt, turn.answeredAt);
-                session.sendAgentMessage(agyRoundSummary(turn.usage, durationMs, this.currentModelId, generationMs, turn.numTurns ?? turn.transcriptNumTurns ?? null));
+                // agy may never have read a steer held as indeterminate, so only
+                // an accepted one starts a segment.
+                const confirmed = turn.requests.filter((request) => request.steerLocalId === null || request.confirmed);
+                session.sendAgentMessage(agyRoundSummary(turn.usage, durationMs, this.currentModelId, generationMs, turn.numTurns ?? turn.transcriptNumTurns ?? null,
+                    agyRoundSegments(turn.sentAt, confirmed, turn.generation)));
+                this.messagesSinceContextUsage += 1;
+            }
+            if (
+                this.lastContextUsage
+                && this.lastContextUsage.model === this.currentModelId
+                && this.messagesSinceContextUsage >= CONTEXT_USAGE_REEMIT_AFTER_MESSAGES
+            ) {
+                this.forwardContextUsage({
+                    type: 'usage',
+                    inputTokens: 0,
+                    outputTokens: 0,
+                    contextTokens: this.lastContextUsage.contextTokens,
+                    ...(this.lastContextUsage.contextWindow !== undefined
+                        ? { contextWindow: this.lastContextUsage.contextWindow }
+                        : {})
+                });
             }
             session.onThinkingChange(false);
             await this.permissionHandler?.cancelAll('Prompt finished');
@@ -1577,55 +2109,200 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
      * would spin, so it shows the command as running in the background; the
      * real result replaces this one when it comes.
      */
-    private closeBackgroundCommands(turn: AgyTurn, turnStartStepIndex: number, idle = false, internal = false): void {
-        if (this.backendLost || (!idle && (turn.aborted || turn.stopReason !== 'end_turn'))) return;
+    private closeBackgroundCommands(
+        turn: AgyTurn,
+        turnStartStepIndex: number,
+        idle = false,
+        internal = false,
+        idleWakeupSteps?: AgyTranscriptStep[]
+    ): void {
+        if (turn.stalled ? turn.aborted : this.backendLost || (!idle && (turn.aborted || turn.stopReason !== 'end_turn'))) return;
         const openIds = [...turn.openCommands].sort((a, b) => {
             const ordA = turn.commandCallIds.indexOf(a);
             const ordB = turn.commandCallIds.indexOf(b);
             return (ordA >= 0 ? ordA : Number.MAX_SAFE_INTEGER) - (ordB >= 0 ? ordB : Number.MAX_SAFE_INTEGER);
         });
-        // Live agy completes a wakeup's commands by call id, so only a prompt turn's
-        // own commands are matched to task ids, and only to rows after its USER_INPUT
-        // (not yet flushed: left unmatched). The transcript window is never a timing guess.
-        const live = this.usesLiveWakeupRendering();
-        let bindFrom: number | null = idle || (live && internal) ? null : turnStartStepIndex;
-        let turnSteps = bindFrom !== null && openIds.length > 0 && this.acpSessionId
-            ? readAgyTranscriptStepsAfter(this.brainDir, this.acpSessionId, turnStartStepIndex)
-            : [];
-        if (live && bindFrom !== null) {
-            const own = turnSteps.findIndex((step) => step.source === 'USER_EXPLICIT' && step.type === 'USER_INPUT');
-            turnSteps = own >= 0 ? turnSteps.slice(own) : [];
-            bindFrom = own >= 0 ? turnSteps[0]!.step_index : null;
+        // Live agy normally completes a wakeup's commands by call id, so preempted
+        // and reattached wakeups stay unmatched rather than guessing a timing window.
+        // A completed idle wakeup has an explicit transcript slice (`idleWakeupSteps`),
+        // so its commands can bind unambiguously to task ids for later transcript-only
+        // kills or completions. A prompt turn's own commands bind only to rows after
+        // its USER_INPUT (not yet flushed: left unmatched).
+        const live = turn.stalled ? turn.stalledLive : this.usesLiveWakeupRendering();
+        let bindFrom: number | null;
+        let turnSteps: AgyTranscriptStep[];
+        if (idle) {
+            if (idleWakeupSteps && idleWakeupSteps.length > 0 && openIds.length > 0) {
+                bindFrom = idleWakeupSteps[0]!.step_index - 1;
+                turnSteps = idleWakeupSteps;
+            } else {
+                bindFrom = null;
+                turnSteps = [];
+            }
+        } else if (live && internal) {
+            bindFrom = null;
+            turnSteps = [];
+        } else {
+            bindFrom = turnStartStepIndex;
+            turnSteps = openIds.length > 0 && this.acpSessionId
+                ? readAgyTranscriptStepsAfter(this.brainDir, this.acpSessionId, turnStartStepIndex)
+                : [];
+            if (live) {
+                const own = turnSteps.findIndex((step) => step.source === 'USER_EXPLICIT' && step.type === 'USER_INPUT');
+                turnSteps = own >= 0 ? turnSteps.slice(own) : [];
+                bindFrom = own >= 0 ? turnSteps[0]!.step_index : null;
+            }
         }
-        const taskIds = extractAgyBackgroundTaskIds(turnSteps);
+        const records = extractAgyBackgroundCommandRecords(turnSteps);
+        if (bindFrom !== null && openIds.length > 0 && this.acpSessionId && this.backgroundCommands.some((entry) => !entry.taskId)) {
+            resolveAgyBackgroundTaskIds(this.brainDir, this.acpSessionId, this.backgroundCommands, turnStartStepIndex);
+        }
+        const claimedTaskIds = new Set<string>(
+            this.backgroundCommands
+                .map((entry) => entry.taskId)
+                .filter((taskId): taskId is string => Boolean(taskId))
+        );
+        const ownedStepLimit = this.lastTranscriptStepIndex;
+        const ownedTurnSteps = turnSteps.filter((step) => step.step_index <= ownedStepLimit);
+        const completedByTaskId = new Map<string, AgyCompletedBackgroundTask>();
+        if (this.acpSessionId) {
+            for (const step of ownedTurnSteps) {
+                if (step.source !== 'SYSTEM' || step.type !== 'SYSTEM_MESSAGE' || isAgyStepContentTruncated(step)) {
+                    continue;
+                }
+                for (const parsed of parseCompletedBackgroundTasks(step.content, this.acpSessionId)) {
+                    completedByTaskId.set(parsed.taskId, parsed);
+                }
+            }
+        }
+        const killedTaskIds = extractKilledBackgroundTasks(ownedTurnSteps);
+
+        const openSet = new Set(openIds);
+        const finishedOrdinals = turn.commandCallIds
+            .map((callId, ordIdx) => (!openSet.has(callId) ? ordIdx : -1))
+            .filter((ordIdx) => ordIdx >= 0);
+
+        let registeredAny = false;
+        let retiredAny = false;
         for (let idx = 0; idx < openIds.length; idx += 1) {
             const id = openIds[idx]!;
-            const callOrdinal = turn.commandCallIds.indexOf(id);
-            const ordinalInTurn = callOrdinal >= 0 ? callOrdinal : idx;
-            const taskId = taskIds[ordinalInTurn];
             const existing = this.backgroundCommands.find((entry) => entry.callId === id);
+            const isPriorCall = existing !== undefined || turn.priorBackgroundCallIds.has(id);
+            const callOrdinal = turn.commandCallIds.indexOf(id);
+            const ordinalInTurn = !isPriorCall && callOrdinal >= 0 ? callOrdinal : undefined;
+            const commandLine = turn.bgCommandLines.get(id);
+            let taskId = existing?.taskId;
+            if (bindFrom !== null && !isPriorCall) {
+                const idleCountsMatch = !idle || turn.commandCallIds.length === records.length;
+                if (idleCountsMatch) {
+                    const reservedOrdinals = new Set<number>(finishedOrdinals);
+                    for (let otherIdx = 0; otherIdx < openIds.length; otherIdx += 1) {
+                        if (otherIdx === idx) continue;
+                        const otherId = openIds[otherIdx]!;
+                        if (
+                            turn.priorBackgroundCallIds.has(otherId)
+                            || this.backgroundCommands.some((entry) => entry.callId === otherId)
+                        ) {
+                            continue;
+                        }
+                        const otherOrdinal = turn.commandCallIds.indexOf(otherId);
+                        if (otherOrdinal >= 0) {
+                            reservedOrdinals.add(otherOrdinal);
+                        }
+                    }
+                    taskId = matchAgyBackgroundTaskId(records, ordinalInTurn, commandLine, claimedTaskIds, reservedOrdinals);
+                } else if (commandLine !== undefined) {
+                    const sameCmdOpenCount = openIds.filter((otherId) =>
+                        !turn.priorBackgroundCallIds.has(otherId)
+                        && !this.backgroundCommands.some((entry) => entry.callId === otherId)
+                        && turn.bgCommandLines.get(otherId) === commandLine
+                    ).length;
+                    if (sameCmdOpenCount === 1) {
+                        taskId = matchAgyBackgroundTaskId(records, undefined, commandLine, claimedTaskIds);
+                    }
+                }
+                if (taskId) claimedTaskIds.add(taskId);
+            }
+
+            const completed = taskId ? completedByTaskId.get(taskId) : undefined;
+            const killed = !completed && (
+                killedTaskIds.has(id)
+                || (taskId !== undefined && [...killedTaskIds].some((killedId) => matchesBackgroundTaskId(killedId, taskId)))
+            );
+
+            if (completed || killed) {
+                const bgIdx = this.backgroundCommands.findIndex((entry) => entry.callId === id);
+                if (bgIdx >= 0) this.backgroundCommands.splice(bgIdx, 1);
+                if (this.activeBgTasks.delete(id)) retiredAny = true;
+                this.noteSettledFromTranscript(taskId);
+                if (!this.nativeToolNames.has(id)) {
+                    this.nativeToolNames.set(id, 'run_command');
+                }
+                if (completed) {
+                    this.forwardAgentMessage(
+                        this.showQuestionCard(buildAgyBackgroundCompletionToolResult(id, completed))
+                    );
+                } else {
+                    this.forwardAgentMessage(
+                        this.showQuestionCard(buildAgyBackgroundKilledToolResult(id))
+                    );
+                }
+                continue;
+            }
+
             if (!existing) {
-                this.backgroundCommands.push(bindFrom === null
-                    ? { callId: id }
-                    : { callId: id, afterStepIndex: bindFrom, ordinalInTurn, ...(taskId ? { taskId } : {}) });
-            } else if (taskId && !existing.taskId) {
-                existing.taskId = taskId;
+                this.backgroundCommands.push(bindFrom === null || (idle && !taskId)
+                    ? {
+                        callId: id,
+                        ...(commandLine !== undefined ? { commandLine } : {})
+                    }
+                    : idle
+                        ? {
+                            callId: id,
+                            afterStepIndex: bindFrom,
+                            ...(commandLine !== undefined ? { commandLine } : {}),
+                            taskId
+                        }
+                        : {
+                            callId: id,
+                            afterStepIndex: bindFrom,
+                            ...(ordinalInTurn !== undefined ? { ordinalInTurn } : {}),
+                            ...(finishedOrdinals.length > 0 ? { reservedOrdinals: [...finishedOrdinals] } : {}),
+                            ...(commandLine !== undefined ? { commandLine } : {}),
+                            ...(taskId ? { taskId } : {})
+                        });
+            } else {
+                if (taskId && !existing.taskId) {
+                    existing.taskId = taskId;
+                }
+                if (commandLine !== undefined && !existing.commandLine) {
+                    existing.commandLine = commandLine;
+                }
+                // Idle Stop dismissed this running task from the indicator; keep it
+                // tracked for eventual settlement without surfacing it again.
+                if (existing.dismissedFromIndicator) {
+                    continue;
+                }
             }
             const placeholder = convertAgentMessage(
                 { type: 'tool_result', id, output: AGY_BACKGROUND_COMMAND_RESULT, status: 'completed' },
                 this.currentModelId
             );
             if (placeholder) this.session.sendAgentMessage(placeholder);
-        }
-        // The background-task indicator mirrors these cards: register every
-        // command agy left open at end_turn so the hub shows it running until
-        // its real result lands.
-        for (const id of openIds) {
+
             const description = turn.bgTaskDescriptions.get(id);
-            if (description !== undefined) this.activeBgTasks.set(id, description);
+            if (description !== undefined) {
+                this.activeBgTasks.set(id, description);
+                registeredAny = true;
+            }
         }
-        if (openIds.length > 0) this.emitBackgroundTasksSnapshot();
+        this.recordDeferredTruncatedSystemSteps(ownedTurnSteps);
+        // The background-task indicator mirrors these cards: emit the updated
+        // snapshot if we added running background commands or retired any that
+        // already settled within the turn.
+        if (registeredAny || retiredAny) this.emitBackgroundTasksSnapshot();
         turn.openCommands.clear();
+        turn.bgCommandLines.clear();
     }
 
     /**
@@ -1633,14 +2310,15 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
      * which belong to the turn that still owns the handler. A call whose start
      * was deferred is emitted as new first. A stopped wakeup is discarded instead.
      */
-    private async settleLiveWakeup(): Promise<void> {
+    private async settleLiveWakeup(wakeupSteps?: AgyTranscriptStep[]): Promise<void> {
         if (this.discardingStoppedStarts) return this.discardStoppedWakeup();
         await this.backend?.flushPendingMessageBuffers();
         const turn = this.handlerOwnerTurn;
         this.handlerOwnerTurn = null;
         if (!turn) return;
         this.flushDeferredLiveCommandCalls(turn);
-        this.closeBackgroundCommands(turn, 0, true);
+        const wakeupAfterStep = wakeupSteps && wakeupSteps.length > 0 ? wakeupSteps[0]!.step_index - 1 : 0;
+        this.closeBackgroundCommands(turn, wakeupAfterStep, true, false, wakeupSteps);
         turn.deferredLiveCommandCalls.clear();
         turn.openCommands.clear();
     }
@@ -1727,19 +2405,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         if (this.permissionHandler?.hasPendingRequests()) {
             return { steered: false, error: 'Antigravity is waiting for your approval or answer; respond to it, then steer' };
         }
-        const taken = session.queue.takeByLocalId(localId);
-        if (!taken) return { steered: false, error: 'Message not in queue' };
-        if (taken.item.isolate) {
-            session.queue.restoreReservation(taken);
-            return { steered: false, error: 'Control commands cannot be steered' };
-        }
-        if (agyTurnConfigKey(taken.item.mode) !== turn.steerConfigKey) {
-            session.queue.restoreReservation(taken);
-            return { steered: false, error: 'Queued message mode differs from the active turn' };
-        }
-        if (!session.queue.beginReservationDispatch(taken)) {
-            return { steered: false, error: 'Steer cancelled' };
-        }
+        const reserved = reserveQueuedSteer(session.queue, localId, (item) => agyTurnConfigKey(item.mode) === turn.steerConfigKey);
+        if ('error' in reserved) return reserved;
+        const { reservation: taken } = reserved;
         if (!await session.client.setSteerDeliveryState([localId], 'dispatching')) {
             session.queue.markReservationIndeterminate(taken);
             session.client.emitSteerIndeterminate([localId]);
@@ -1747,11 +2415,25 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         }
         let resolved = false;
         let steerCounted = false;
+        const request: AgyTurnRequest = { steerLocalId: localId, answeredAt: null, usage: null };
         let forgetEcho = () => {};
+        const accept = () => {
+            if (resolved) return;
+            resolved = true;
+            if (!session.queue.commitReservation(taken)) return;
+            request.confirmed = true;
+            this.messageBuffer.addMessage(taken.item.message, 'user');
+            session.client.emitMessagesConsumed([localId], { steered: true });
+        };
+        const holdIndeterminate = () => {
+            if (resolved) return;
+            if (session.queue.markReservationIndeterminate(taken)) {
+                session.client.emitSteerIndeterminate([localId]);
+            }
+        };
         const markIndeterminate = () => {
             if (resolved) return;
             resolved = true;
-            forgetEcho();
             if (session.queue.markReservationIndeterminate(taken)) {
                 session.client.emitSteerIndeterminate([localId]);
             }
@@ -1760,6 +2442,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (resolved) return;
             resolved = true;
             forgetEcho();
+            turn.requests = turn.requests.filter((entry) => entry !== request);
             if (steerCounted) {
                 steerCounted = false;
                 turn.steersTaken -= 1;
@@ -1810,6 +2493,43 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             return { steered: false, error: 'Antigravity is waiting for your approval or answer; respond to it, then steer' };
         }
 
+        // Anything agy writes after this verified step may be the steer.
+        // If the transcript is unreadable or stale, leave the boundary unknown
+        // so this steer uses the existing echo and turn-end paths.
+        const steerAfterStepIndex = readFreshAgyTranscriptLatestStepIndex(this.brainDir, acpSessionId);
+        const steerSignal: AgyTurn['steerSignals'][number] = {
+            text: normalizeEcho(promptTextForEcho(steerPrompt)),
+            echo: '',
+            accept,
+            transcriptText: promptTextForTranscript(steerPrompt),
+            afterStepIndex: steerAfterStepIndex,
+            echoed: false,
+            recorded: false,
+            cancelled: false
+        };
+        forgetEcho = () => {
+            turn.steerSignals = turn.steerSignals.filter((entry) => entry !== steerSignal);
+        };
+        // Keep an indeterminate dispatch in `turn.steerSignals` through final
+        // reconciliation so a competing identical steer cannot claim its row or
+        // echo, while still letting unambiguous evidence settle this steer.
+        const recordIndeterminateDispatch = () => {
+            steerSignal.cancelled = true;
+            if (!turn.steerSignals.includes(steerSignal)) {
+                turn.steerSignals.push(steerSignal);
+            }
+            if (this.turn === turn) {
+                this.backendLost = true;
+                holdIndeterminate();
+                turn.cancelledSteers.push(markIndeterminate);
+                if (!turn.abandonSteers.includes(markIndeterminate)) {
+                    turn.abandonSteers.push(markIndeterminate);
+                }
+                this.watchSteerTranscript(turn);
+            } else {
+                markIndeterminate();
+            }
+        };
         let steer: ReturnType<AcpSdkBackend['beginSoftSteerPrompt']>;
         try {
             steer = backend.beginSoftSteerPrompt(
@@ -1821,15 +2541,16 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                         // out, and a second one would read as another turn.
                         if (this.turn !== turn) return;
                         this.forwardContextUsage(usage);
-                        if (hasBillableAgyUsage(usage)) {
+                        if (hasProcessedUsage(usage) || !hasContextFields(usage)) {
                             turn.usage = addAgyUsage(turn.usage, usage);
+                            request.usage = addAgyUsage(request.usage, usage);
                         }
                     }
                 }
             );
         } catch (error) {
             if (isAcpIndeterminateError(error)) {
-                markIndeterminate();
+                recordIndeterminateDispatch();
                 return { steered: false, error: 'Steer outcome is being reconciled' };
             }
             // No open request to fold into (the turn just ended): keep it queued.
@@ -1840,47 +2561,64 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         // Register before awaiting dispatch so the turn cannot end in between.
         const settled = Promise.all([steer.dispatched, steer.completed]).then(() => {}, () => {});
         turn.steers.push(settled);
+        turn.requests.push(request);
         turn.steersTaken += 1;
         steerCounted = true;
-        turn.steerAnswers.push(steer.answered.then(() => {
-            if (this.turn === turn) {
-                turn.answeredAt = Date.now();
-            }
-        }));
         // agy echoes a steer (user_message_chunk) when it folds it into the
         // turn, which is the moment it belongs in the transcript; the request
         // itself is only answered when the turn ends.
-        const accept = () => {
-            if (resolved) return;
-            resolved = true;
-            forgetEcho();
-            session.queue.commitReservation(taken);
-            this.messageBuffer.addMessage(taken.item.message, 'user');
-            session.client.emitMessagesConsumed([localId], { steered: true });
-        };
-        forgetEcho = () => {
-            turn.unechoedSteers = turn.unechoedSteers.filter((entry) => entry.accept !== accept);
-        };
-        turn.unechoedSteers.push({ text: normalizeEcho(promptTextForEcho(steerPrompt)), echo: '', accept });
+        turn.steerSignals.push(steerSignal);
+        turn.steerAnswers.push(steer.answered.then((answer) => {
+            // A cancelled or indeterminate answer arrives before late output
+            // drains; mark the steer immediately so any echo during the drain
+            // cannot commit it ahead of a competing identical steer.
+            if (answer === 'cancelled' || answer === 'lost') {
+                steerSignal.cancelled = true;
+            }
+            // A refused steer leaves no transcript row or echo; it stops matching
+            // now, before HAPI drains output and puts it back in the queue, so
+            // any buffered echo or pending transcript row waiting on it can
+            // settle immediately.
+            if (answer === 'refused' && !resolved && !steerSignal.cancelled) {
+                forgetEcho();
+                if (this.turn === turn) {
+                    this.matchBufferedSteerEchoes(turn);
+                    this.reconcilePendingSteerTranscriptRows(turn);
+                }
+            }
+            if (this.turn === turn) {
+                turn.answeredAt = Date.now();
+                request.answeredAt = turn.answeredAt;
+            }
+        }));
         turn.abandonSteers.push(markIndeterminate);
+        this.watchSteerTranscript(turn);
 
         try {
             await steer.dispatched;
         } catch (error) {
             if (isAcpIndeterminateError(error)) {
-                markIndeterminate();
+                recordIndeterminateDispatch();
                 return { steered: false, error: 'Steer outcome is being reconciled' };
             }
             await restoreQueued();
+            if (this.turn === turn) {
+                this.matchBufferedSteerEchoes(turn);
+                this.reconcilePendingSteerTranscriptRows(turn);
+            }
             return { steered: false, error: 'Failed to steer into the active turn' };
         }
 
         void steer.completed.then((stopReason) => {
-            // Stop answers an open steer with `cancelled`; without the echo,
-            // agy may or may not have folded it in, so hold it for an
-            // explicit Retry/Cancel.
+            // Stop answers an open steer with `cancelled`; mark it cancelled so
+            // an ambiguous late echo cannot commit it ahead of a still-pending
+            // identical steer, while keeping it eligible for final turn
+            // transcript reconciliation. Remaining unconfirmed steers stay held
+            // for Retry/Cancel.
             if (stopReason === 'cancelled') {
-                markIndeterminate();
+                steerSignal.cancelled = true;
+                if (this.turn === turn) turn.cancelledSteers.push(markIndeterminate);
+                else markIndeterminate();
                 return;
             }
             // A later steer makes agy answer this one's request at once, before
@@ -1890,14 +2628,841 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             else accept();
         }, (error) => {
             if (isAcpIndeterminateError(error)) {
-                if (this.turn === turn) this.backendLost = true;
-                markIndeterminate();
+                steerSignal.cancelled = true;
+                if (this.turn === turn) {
+                    this.backendLost = true;
+                    turn.cancelledSteers.push(markIndeterminate);
+                } else {
+                    markIndeterminate();
+                }
                 return;
             }
             // An explicit JSON-RPC error: agy never took the message.
-            void restoreQueued();
+            void restoreQueued().finally(() => {
+                if (this.turn === turn) {
+                    this.matchBufferedSteerEchoes(turn);
+                    this.reconcilePendingSteerTranscriptRows(turn);
+                }
+            });
         });
         return { steered: true };
+    }
+
+    /**
+     * Confirms steers from agy's transcript while they wait: agy >= 1.5.9 sends
+     * no echo for a steer, so without this a steer agy already took would
+     * show as waiting until the turn ends.
+     */
+    private hasTranscriptWaitingSteer(turn: AgyTurn): boolean {
+        return turn.steerSignals.some(
+            (entry) => entry.transcriptText.length > 0 && entry.afterStepIndex !== null && !entry.echoed && !entry.recorded
+        );
+    }
+
+    private watchSteerTranscript(turn: AgyTurn): void {
+        if (turn.steerTranscriptTimer || turn.promptAfterStepIndex === null || !this.hasTranscriptWaitingSteer(turn)) {
+            return;
+        }
+        const timer = setInterval(() => {
+            let waiting = false;
+            try {
+                waiting = this.turn === turn && this.confirmSteersFromTranscript(turn);
+            } catch (error) {
+                logger.debug('[agy-acp] steer transcript check failed', error);
+            }
+            if (!waiting) this.stopSteerTranscriptWatch(turn);
+        }, STEER_TRANSCRIPT_POLL_MS);
+        timer.unref?.();
+        turn.steerTranscriptTimer = timer;
+    }
+
+    private stopSteerTranscriptWatch(turn: AgyTurn): void {
+        if (!turn.steerTranscriptTimer) return;
+        clearInterval(turn.steerTranscriptTimer);
+        turn.steerTranscriptTimer = null;
+    }
+
+    private reconcileSteerTranscriptSafely(turn: AgyTurn): void {
+        try {
+            this.confirmSteersFromTranscript(turn);
+        } catch (error) {
+            logger.debug('[agy-acp] final steer transcript check failed', error);
+        }
+    }
+
+    private eligibleTranscriptCounts(turn: AgyTurn, stepIndex: number): Map<string, number> {
+        const counts = new Map<string, number>();
+        for (const entry of turn.steerSignals) {
+            if (entry.recorded || !entry.transcriptText) continue;
+            if (entry.afterStepIndex !== null && entry.afterStepIndex >= stepIndex) continue;
+            counts.set(entry.transcriptText, (counts.get(entry.transcriptText) ?? 0) + 1);
+        }
+        return counts;
+    }
+
+    /**
+     * Attributes pending transcript rows to steer reservations only when the
+     * partitioning and ownership across eligible sends are unambiguous.
+     */
+    private reconcilePendingSteerTranscriptRows(turn: AgyTurn): void {
+        if (turn.pendingSteerTranscriptRows.length === 0) return;
+
+        for (;;) {
+            // Re-evaluate rows that did not yet have a unique partition.
+            const kept: typeof turn.pendingSteerTranscriptRows = [];
+            for (const row of turn.pendingSteerTranscriptRows) {
+                if (row.demands === null) {
+                    const partition = partitionTranscriptRequest(
+                        row.rawText,
+                        this.eligibleTranscriptCounts(turn, row.stepIndex)
+                    );
+                    if (partition.kind === 'none') continue;
+                    if (partition.kind === 'unique') {
+                        row.demands = partition.counts;
+                    }
+                }
+                if (row.demands === null || row.demands.size > 0) {
+                    kept.push(row);
+                }
+            }
+            turn.pendingSteerTranscriptRows = kept;
+
+            // Group uniquely partitioned demands by steer text.
+            const demandsByText = new Map<string, Array<{ row: (typeof kept)[number]; stepIndex: number; count: number }>>();
+            for (const row of turn.pendingSteerTranscriptRows) {
+                if (!row.demands) continue;
+                for (const [text, count] of row.demands) {
+                    if (count <= 0) continue;
+                    let list = demandsByText.get(text);
+                    if (!list) {
+                        list = [];
+                        demandsByText.set(text, list);
+                    }
+                    list.push({ row, stepIndex: row.stepIndex, count });
+                }
+            }
+
+            let progressed = false;
+            for (const [text, entries] of demandsByText) {
+                entries.sort((a, b) => a.stepIndex - b.stepIndex);
+                const cutoffs = [...new Set(entries.map((item) => item.stepIndex))];
+                for (const cutoff of cutoffs) {
+                    const prefixItems = entries.filter((item) => item.stepIndex <= cutoff);
+                    const demandSteps: number[] = [];
+                    for (const item of prefixItems) {
+                        for (let i = 0; i < item.count; i += 1) {
+                            demandSteps.push(item.stepIndex);
+                        }
+                    }
+                    const eligible = turn.steerSignals.filter(
+                        (entry) => !entry.recorded
+                            && entry.transcriptText === text
+                            && (entry.afterStepIndex === null || entry.afterStepIndex < cutoff)
+                    );
+                    if (eligible.length === 0 || eligible.length !== demandSteps.length) continue;
+                    // Unknown dispatch boundary: cannot prove the row came after dispatch.
+                    if (eligible.some((entry) => entry.afterStepIndex === null)) continue;
+
+                    const sortedEligible = [...eligible].sort(
+                        (a, b) => (a.afterStepIndex as number) - (b.afterStepIndex as number)
+                    );
+                    const matchesOrder = sortedEligible.every(
+                        (entry, idx) => (entry.afterStepIndex as number) < demandSteps[idx]!
+                    );
+                    if (!matchesOrder) continue;
+
+                    for (const item of prefixItems) {
+                        item.row.demands?.delete(text);
+                    }
+                    for (const entry of sortedEligible) {
+                        entry.recorded = true;
+                        entry.accept();
+                        this.settleSteerSignal(turn, entry);
+                    }
+                    progressed = true;
+                    break;
+                }
+                if (progressed) break;
+            }
+
+            turn.pendingSteerTranscriptRows = turn.pendingSteerTranscriptRows.filter(
+                (row) => row.demands === null || row.demands.size > 0
+            );
+            if (!progressed) break;
+        }
+    }
+
+    private priorTurnUnseenTextCounts(stepIndex: number, allowUnknownBoundary: boolean): Map<string, number> {
+        const counts = new Map<string, number>();
+        for (const entry of this.priorTurnUnseenEntries) {
+            if (entry.text === null) continue;
+            if (entry.afterStepIndex === null) {
+                if (!allowUnknownBoundary) continue;
+            } else if (entry.afterStepIndex >= stepIndex) {
+                continue;
+            }
+            counts.set(entry.text, (counts.get(entry.text) ?? 0) + 1);
+        }
+        return counts;
+    }
+
+    private hasPriorTurnUnseenUnknown(stepIndex: number, allowUnknownBoundary: boolean): boolean {
+        return this.priorTurnUnseenEntries.some((entry) =>
+            entry.text === null
+            && (entry.afterStepIndex === null ? allowUnknownBoundary : entry.afterStepIndex < stepIndex)
+        );
+    }
+
+    private consumePriorTurnUnseenUnknown(stepIndex: number, allowUnknownBoundary: boolean): boolean {
+        let bestIdx = -1;
+        let bestBoundary = Number.POSITIVE_INFINITY;
+        for (let i = 0; i < this.priorTurnUnseenEntries.length; i += 1) {
+            const entry = this.priorTurnUnseenEntries[i]!;
+            if (entry.text !== null) continue;
+            if (entry.afterStepIndex === null) {
+                if (!allowUnknownBoundary) continue;
+                if (bestIdx === -1) bestIdx = i;
+            } else if (entry.afterStepIndex < stepIndex && entry.afterStepIndex < bestBoundary) {
+                bestBoundary = entry.afterStepIndex;
+                bestIdx = i;
+            }
+        }
+        if (bestIdx < 0) return false;
+        this.priorTurnUnseenEntries.splice(bestIdx, 1);
+        return true;
+    }
+
+    private consumePriorTurnUnseenRow(
+        request: string,
+        stepIndex: number,
+        allowUnknownBoundary: boolean
+    ): boolean {
+        // Always include unknown-boundary entries as competing explanations so
+        // pre-turn scans never spend bounded entries on a row that could belong
+        // to an unreadable-turn input (e.g. `alpha\n\nbeta` vs `alpha` + `beta`).
+        const allCounts = this.priorTurnUnseenTextCounts(stepIndex, true);
+        if (allCounts.size === 0) return false;
+        const partition = partitionTranscriptRequest(request, allCounts);
+        if (partition.kind === 'none') return false;
+        if (partition.kind === 'ambiguous') {
+            return allowUnknownBoundary;
+        }
+        if (!allowUnknownBoundary) {
+            const boundedCounts = this.priorTurnUnseenTextCounts(stepIndex, false);
+            for (const [text, used] of partition.counts) {
+                if ((boundedCounts.get(text) ?? 0) < used) {
+                    return false;
+                }
+            }
+        }
+        for (const [text, used] of partition.counts) {
+            for (let k = 0; k < used; k += 1) {
+                let bestIdx = -1;
+                let bestBoundary = Number.NEGATIVE_INFINITY;
+                for (let i = 0; i < this.priorTurnUnseenEntries.length; i += 1) {
+                    const entry = this.priorTurnUnseenEntries[i]!;
+                    if (entry.text !== text) continue;
+                    if (entry.afterStepIndex === null) {
+                        if (!allowUnknownBoundary) continue;
+                        if (bestIdx === -1) bestIdx = i;
+                    } else if (entry.afterStepIndex < stepIndex && entry.afterStepIndex > bestBoundary) {
+                        bestBoundary = entry.afterStepIndex;
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx >= 0) {
+                    this.priorTurnUnseenEntries.splice(bestIdx, 1);
+                }
+            }
+        }
+        return true;
+    }
+
+    private couldAnySteerOwnStep(turn: AgyTurn, stepIndex: number): boolean {
+        return turn.steerSignals.some(
+            (entry) => entry.afterStepIndex === null || entry.afterStepIndex < stepIndex
+        );
+    }
+
+    private couldAnyImageSteerOwnStep(turn: AgyTurn, stepIndex: number): boolean {
+        return turn.steerSignals.some(
+            (entry) => entry.transcriptText.length === 0
+                && (entry.afterStepIndex === null || entry.afterStepIndex < stepIndex)
+        );
+    }
+
+    private clearPriorTurnUnseenState(): void {
+        this.priorTurnUnseenEntries = [];
+        this.priorTurnTruncatedStepIndices.clear();
+        this.priorTurnIngestedStepIndices.clear();
+    }
+
+    private reconcilePriorUnseenBeforeTurn(acpSessionId: string, freshBoundary: number | null): void {
+        if (freshBoundary === null) return;
+        if (this.priorTurnUnseenEntries.length === 0) {
+            this.clearPriorTurnUnseenState();
+            this.lastUnseenScanStepIndex = Math.max(this.lastUnseenScanStepIndex, freshBoundary);
+            return;
+        }
+        // Only entries with a verified pre-dispatch boundary below `freshBoundary`
+        // can be reconciled against pre-turn steps: entries whose boundary was
+        // unknown (e.g. transcript read failure) must NOT be spent on historical
+        // rows after recovery.
+        const hasBoundedPrior = this.priorTurnUnseenEntries.some(
+            (entry) => entry.afterStepIndex !== null && entry.afterStepIndex < freshBoundary
+        );
+        if (!hasBoundedPrior) {
+            this.priorTurnTruncatedStepIndices.clear();
+            this.lastUnseenScanStepIndex = Math.max(this.lastUnseenScanStepIndex, freshBoundary);
+            for (const stepIndex of this.priorTurnIngestedStepIndices) {
+                if (stepIndex <= this.lastUnseenScanStepIndex) {
+                    this.priorTurnIngestedStepIndices.delete(stepIndex);
+                }
+            }
+            return;
+        }
+        // Re-check any unresolved truncated prior steps alongside steps newly
+        // covered up to `freshBoundary`, without re-consuming rows already
+        // attributed in an earlier turn.
+        let scanAfter = this.lastUnseenScanStepIndex;
+        for (const stepIndex of this.priorTurnTruncatedStepIndices) {
+            if (stepIndex <= freshBoundary && stepIndex - 1 < scanAfter) {
+                scanAfter = stepIndex - 1;
+            }
+        }
+        if (scanAfter >= freshBoundary) return;
+
+        const read = readFreshAgyTranscriptStepsAfter(this.brainDir, acpSessionId, scanAfter);
+        if (!read.ok) return;
+        for (const step of [...read.steps].sort((a, b) => a.step_index - b.step_index)) {
+            if (step.step_index > freshBoundary) continue;
+            const isTrackedTruncated = this.priorTurnTruncatedStepIndices.has(step.step_index);
+            if (!isTrackedTruncated && step.step_index <= this.lastUnseenScanStepIndex) continue;
+            if (!isTrackedTruncated && this.priorTurnIngestedStepIndices.has(step.step_index)) continue;
+            if (step.type !== 'USER_INPUT' || step.source !== 'USER_EXPLICIT') {
+                this.priorTurnTruncatedStepIndices.delete(step.step_index);
+                continue;
+            }
+            if (isTruncatedUserInputContent(step)) {
+                const couldMatchBoundedEntry = this.priorTurnUnseenEntries.some(
+                    (entry) => entry.afterStepIndex !== null && entry.afterStepIndex < step.step_index
+                );
+                if (couldMatchBoundedEntry) {
+                    this.priorTurnTruncatedStepIndices.add(step.step_index);
+                } else {
+                    this.priorTurnTruncatedStepIndices.delete(step.step_index);
+                }
+                continue;
+            }
+            this.priorTurnTruncatedStepIndices.delete(step.step_index);
+            const parsed = parseAgyUserRequest(step.content);
+            if (parsed.kind === 'invalid') continue;
+            if (parsed.kind === 'empty') {
+                this.consumePriorTurnUnseenUnknown(step.step_index, false);
+                continue;
+            }
+            this.consumePriorTurnUnseenRow(parsed.text, step.step_index, false);
+        }
+        this.lastUnseenScanStepIndex = Math.max(this.lastUnseenScanStepIndex, freshBoundary);
+        for (const stepIndex of this.priorTurnIngestedStepIndices) {
+            if (stepIndex <= this.lastUnseenScanStepIndex) {
+                this.priorTurnIngestedStepIndices.delete(stepIndex);
+            }
+        }
+        if (this.priorTurnUnseenEntries.length === 0) {
+            this.clearPriorTurnUnseenState();
+        }
+    }
+
+    private recordUnseenTurnUserRowsSafely(turn: AgyTurn): void {
+        try {
+            this.recordUnseenTurnUserRows(turn);
+        } catch (error) {
+            logger.debug('[agy-acp] unseen user-row bookkeeping failed', error);
+        }
+    }
+
+    /**
+     * Records any user rows from a finishing turn that have not yet appeared in
+     * transcript.jsonl so a late flush into the next turn cannot spoof the next
+     * turn's prompt boundary or confirm a pending steer.
+     */
+    private recordUnseenTurnUserRows(turn: AgyTurn): void {
+        const acpSessionId = this.acpSessionId;
+        if (acpSessionId && turn.promptAfterStepIndex !== null) {
+            this.reconcilePriorUnseenBeforeTurn(acpSessionId, turn.promptAfterStepIndex);
+        }
+        if (turn.sentAt !== null && !turn.promptRefused && turn.promptStepIndex === null && acpSessionId && turn.promptAfterStepIndex !== null) {
+            const read = readFreshAgyTranscriptStepsAfter(
+                this.brainDir,
+                acpSessionId,
+                Math.max(turn.promptAfterStepIndex, turn.steerTranscriptCursor)
+            );
+            if (read.ok) {
+                let blockedByInTurnTruncated = false;
+                for (const step of [...read.steps].sort((a, b) => a.step_index - b.step_index)) {
+                    if (step.type !== 'USER_INPUT' || step.source !== 'USER_EXPLICIT') continue;
+                    const blocked = blockedByInTurnTruncated || this.priorTurnTruncatedStepIndices.size > 0;
+                    if (isTruncatedUserInputContent(step)) {
+                        if (
+                            !blocked
+                            && this.priorTurnUnseenEntries.length === 0
+                            && !this.couldAnySteerOwnStep(turn, step.step_index)
+                        ) {
+                            turn.promptStepIndex = step.step_index;
+                            this.clearPriorTurnUnseenState();
+                            turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                            break;
+                        }
+                        blockedByInTurnTruncated = true;
+                        continue;
+                    }
+                    const parsed = parseAgyUserRequest(step.content);
+                    if (parsed.kind === 'invalid') continue;
+                    if (blocked) {
+                        if (
+                            parsed.kind === 'text'
+                            && turn.promptTranscriptText.length > 0
+                            && parsed.text === turn.promptTranscriptText
+                            && partitionTranscriptRequest(
+                                parsed.text,
+                                this.priorTurnUnseenTextCounts(step.step_index, true)
+                            ).kind === 'none'
+                        ) {
+                            turn.promptStepIndex = step.step_index;
+                            this.clearPriorTurnUnseenState();
+                            turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                            break;
+                        }
+                        if (
+                            !blockedByInTurnTruncated
+                            && parsed.kind === 'empty'
+                            && !this.hasPriorTurnUnseenUnknown(step.step_index, true)
+                            && turn.promptTranscriptText.length === 0
+                            && !this.couldAnyImageSteerOwnStep(turn, step.step_index)
+                        ) {
+                            turn.promptStepIndex = step.step_index;
+                            this.clearPriorTurnUnseenState();
+                            turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                            break;
+                        }
+                        continue;
+                    }
+                    if (parsed.kind === 'empty') {
+                        if (this.consumePriorTurnUnseenUnknown(step.step_index, true)) {
+                            if (
+                                turn.ambiguousPromptStepIndex === null
+                                && turn.promptTranscriptText.length === 0
+                                && !this.couldAnyImageSteerOwnStep(turn, step.step_index)
+                            ) {
+                                turn.ambiguousPromptStepIndex = step.step_index;
+                            }
+                            turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                            continue;
+                        }
+                        if (
+                            turn.promptTranscriptText.length === 0
+                            && !this.couldAnyImageSteerOwnStep(turn, step.step_index)
+                        ) {
+                            turn.promptStepIndex = step.step_index;
+                            turn.ambiguousPromptStepIndex = null;
+                            this.clearPriorTurnUnseenState();
+                            turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                            break;
+                        }
+                        continue;
+                    }
+                    if (this.consumePriorTurnUnseenRow(parsed.text, step.step_index, true)) {
+                        if (
+                            turn.ambiguousPromptStepIndex === null
+                            && turn.promptTranscriptText.length > 0
+                            && parsed.text === turn.promptTranscriptText
+                        ) {
+                            turn.ambiguousPromptStepIndex = step.step_index;
+                        }
+                        turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                        continue;
+                    }
+                    if (
+                        (turn.promptTranscriptText.length > 0 && parsed.text === turn.promptTranscriptText)
+                        || (
+                            turn.promptTranscriptText.length === 0
+                            && this.priorTurnUnseenEntries.length === 0
+                            && !this.couldAnySteerOwnStep(turn, step.step_index)
+                        )
+                    ) {
+                        turn.promptStepIndex = step.step_index;
+                        turn.ambiguousPromptStepIndex = null;
+                        this.clearPriorTurnUnseenState();
+                        turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                        break;
+                    }
+                }
+            }
+        }
+        // Retain at most one unresolved prompt entry when `promptStepIndex` was
+        // not established: if an observed row already decremented a matching
+        // prior-turn entry (1 -> 0) and became `ambiguousPromptStepIndex`,
+        // re-recording this prompt keeps the residual count bounded at 1 so a
+        // genuine late flush (prior steer at step N, this prompt late in the
+        // next turn) still cannot falsely confirm a dropped same-text steer,
+        // while any distinct steer or prompt resolves the ambiguity immediately.
+        if (turn.sentAt !== null && !turn.promptRefused && turn.promptStepIndex === null) {
+            this.priorTurnUnseenEntries.push({
+                text: turn.promptTranscriptText || null,
+                afterStepIndex: turn.promptAfterStepIndex
+            });
+        }
+        if (
+            turn.promptStepIndex !== null
+            && acpSessionId
+            && turn.steerSignals.some((entry) => !entry.recorded && !entry.transcriptText)
+        ) {
+            const read = readFreshAgyTranscriptStepsAfter(
+                this.brainDir,
+                acpSessionId,
+                Math.max(turn.promptStepIndex, turn.steerTranscriptCursor)
+            );
+            if (read.ok) {
+                let blockedByTruncated = false;
+                for (const step of [...read.steps].sort((a, b) => a.step_index - b.step_index)) {
+                    if (step.step_index <= turn.promptStepIndex) continue;
+                    if (step.type !== 'USER_INPUT' || step.source !== 'USER_EXPLICIT') {
+                        if (!blockedByTruncated) {
+                            turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                        }
+                        continue;
+                    }
+                    if (turn.ingestedUserStepIndices.has(step.step_index)) {
+                        if (!blockedByTruncated) {
+                            turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                        }
+                        continue;
+                    }
+                    if (isTruncatedUserInputContent(step)) {
+                        blockedByTruncated = true;
+                        continue;
+                    }
+                    const parsed = parseAgyUserRequest(step.content);
+                    if (parsed.kind === 'empty') {
+                        turn.observedPostPromptEmptyStepIndices.push(step.step_index);
+                        turn.ingestedUserStepIndices.add(step.step_index);
+                        if (!blockedByTruncated) {
+                            turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                        }
+                    }
+                }
+            }
+        }
+        const unrecordedImageSteers = turn.steerSignals
+            .filter((entry) => !entry.recorded && !entry.transcriptText)
+            .sort((a, b) => (b.afterStepIndex ?? Number.NEGATIVE_INFINITY) - (a.afterStepIndex ?? Number.NEGATIVE_INFINITY));
+        const observedEmptySteps = [...new Set(turn.observedPostPromptEmptyStepIndices)].sort((a, b) => a - b);
+        const matchedImageSteers = new Set<AgyTurn['steerSignals'][number]>();
+        for (const stepIndex of observedEmptySteps) {
+            const owner = unrecordedImageSteers.find(
+                (entry) => !matchedImageSteers.has(entry)
+                    && (entry.afterStepIndex === null || entry.afterStepIndex < stepIndex)
+            );
+            if (owner) matchedImageSteers.add(owner);
+        }
+        // Account for uniquely partitioned post-prompt text rows already
+        // observed in this turn (e.g. 1 row observed for 2 identical steers)
+        // so the next turn reserves only the remaining unseen sends rather
+        // than double-counting the observed row past `lastUnseenScanStepIndex`.
+        const unrecordedTextSteers = turn.steerSignals
+            .filter((entry) => !entry.recorded && entry.transcriptText.length > 0)
+            .sort((a, b) => (b.afterStepIndex ?? Number.NEGATIVE_INFINITY) - (a.afterStepIndex ?? Number.NEGATIVE_INFINITY));
+        const matchedTextSteers = new Set<AgyTurn['steerSignals'][number]>();
+        const observedTextDemands = new Map<string, number[]>();
+        const accountedPendingSteps = new Set<number>();
+        for (const row of turn.pendingSteerTranscriptRows) {
+            if (!row.demands) continue;
+            accountedPendingSteps.add(row.stepIndex);
+            for (const [text, count] of row.demands) {
+                if (count <= 0) continue;
+                let steps = observedTextDemands.get(text);
+                if (!steps) {
+                    steps = [];
+                    observedTextDemands.set(text, steps);
+                }
+                for (let k = 0; k < count; k += 1) {
+                    steps.push(row.stepIndex);
+                }
+            }
+        }
+        for (const [text, steps] of observedTextDemands) {
+            steps.sort((a, b) => a - b);
+            for (const stepIndex of steps) {
+                const owner = unrecordedTextSteers.find(
+                    (entry) => entry.transcriptText === text
+                        && !matchedTextSteers.has(entry)
+                        && (entry.afterStepIndex === null || entry.afterStepIndex < stepIndex)
+                );
+                if (owner) matchedTextSteers.add(owner);
+            }
+        }
+        for (const entry of turn.steerSignals) {
+            if (entry.recorded) continue;
+            if (entry.transcriptText) {
+                if (!matchedTextSteers.has(entry)) {
+                    this.priorTurnUnseenEntries.push({
+                        text: entry.transcriptText,
+                        afterStepIndex: entry.afterStepIndex
+                    });
+                }
+            } else if (!matchedImageSteers.has(entry)) {
+                this.priorTurnUnseenEntries.push({
+                    text: null,
+                    afterStepIndex: entry.afterStepIndex
+                });
+            }
+        }
+        this.lastUnseenScanStepIndex = Math.max(
+            this.lastUnseenScanStepIndex,
+            turn.promptAfterStepIndex ?? -1,
+            turn.steerTranscriptCursor
+        );
+        const unaccountedPendingSteps = new Set(
+            turn.pendingSteerTranscriptRows
+                .filter((row) => !accountedPendingSteps.has(row.stepIndex))
+                .map((row) => row.stepIndex)
+        );
+        for (const stepIndex of turn.ingestedUserStepIndices) {
+            if (stepIndex > this.lastUnseenScanStepIndex && !unaccountedPendingSteps.has(stepIndex)) {
+                this.priorTurnIngestedStepIndices.add(stepIndex);
+            }
+        }
+    }
+
+    /** Returns whether steers are still waiting for their transcript step. */
+    private confirmSteersFromTranscript(turn: AgyTurn): boolean {
+        const acpSessionId = this.acpSessionId;
+        const promptAfter = turn.promptAfterStepIndex;
+        if (!acpSessionId || promptAfter === null) return false;
+        const hasAnyUnrecorded = turn.steerSignals.some((entry) => entry.transcriptText.length > 0 && !entry.recorded);
+        if (!hasAnyUnrecorded && turn.pendingSteerTranscriptRows.length === 0) return false;
+
+        if (turn.promptStepIndex === null) {
+            this.reconcilePriorUnseenBeforeTurn(acpSessionId, promptAfter);
+        }
+
+        const read = readFreshAgyTranscriptStepsAfter(
+            this.brainDir,
+            acpSessionId,
+            Math.max(promptAfter, turn.steerTranscriptCursor)
+        );
+        if (!read.ok) {
+            this.reconcilePendingSteerTranscriptRows(turn);
+            return this.hasTranscriptWaitingSteer(turn);
+        }
+
+        const steps = [...read.steps].sort((a, b) => a.step_index - b.step_index);
+        let blockedByInTurnTruncatedStep = false;
+        const isBlocked = () => blockedByInTurnTruncatedStep
+            || (turn.promptStepIndex === null && this.priorTurnTruncatedStepIndices.size > 0);
+        for (const step of steps) {
+            if (step.type !== 'USER_INPUT' || step.source !== 'USER_EXPLICIT') {
+                if (!isBlocked()) {
+                    turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                }
+                continue;
+            }
+            if (turn.promptStepIndex !== null && step.step_index <= turn.promptStepIndex) {
+                // Any row at or before this turn's verified prompt belongs to the
+                // prompt or an earlier turn (including deferred truncated rows
+                // whose full content arrives later) and must never confirm a steer.
+                turn.ingestedUserStepIndices.add(step.step_index);
+                if (!isBlocked()) {
+                    turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                }
+                continue;
+            }
+            if (turn.ingestedUserStepIndices.has(step.step_index)) {
+                if (!isBlocked()) {
+                    turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                }
+                continue;
+            }
+            if (isTruncatedUserInputContent(step)) {
+                const couldOwnPendingSteer = turn.steerSignals.some(
+                    (entry) => !entry.recorded
+                        && entry.transcriptText.length > 0
+                        && (entry.afterStepIndex === null || entry.afterStepIndex < step.step_index)
+                );
+                if (!couldOwnPendingSteer) {
+                    if (turn.promptStepIndex !== null) {
+                        // Prompt boundary is already established and verified dispatch
+                        // boundaries rule out every pending steer for this step.
+                        turn.ingestedUserStepIndices.add(step.step_index);
+                        if (!blockedByInTurnTruncatedStep) {
+                            turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                        }
+                        continue;
+                    }
+                    // When no earlier turn left an unseen user row and no earlier
+                    // step is pending, this truncated step is provably this turn's
+                    // own prompt row, so later complete steer rows can settle.
+                    if (
+                        !isBlocked()
+                        && this.priorTurnUnseenEntries.length === 0
+                        && !this.couldAnySteerOwnStep(turn, step.step_index)
+                    ) {
+                        turn.promptStepIndex = step.step_index;
+                        this.clearPriorTurnUnseenState();
+                        turn.ingestedUserStepIndices.add(step.step_index);
+                        turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                        continue;
+                    }
+                    // Otherwise this truncated row could still establish the prompt
+                    // boundary once transcript_full.jsonl supplies its full content:
+                    // keep it eligible instead of ingesting and skipping past it.
+                    blockedByInTurnTruncatedStep = true;
+                    continue;
+                }
+                // Keep retrying this truncated step without advancing the
+                // contiguous cursor past it, while still allowing later
+                // complete rows to be inspected.
+                blockedByInTurnTruncatedStep = true;
+                continue;
+            }
+
+            const parsed = parseAgyUserRequest(step.content);
+            if (turn.promptStepIndex === null) {
+                if (isBlocked()) {
+                    // An earlier truncated step (from a prior turn or earlier in
+                    // this turn) may turn out to explain a prior-turn row or be
+                    // this turn's prompt. Only let a non-ambiguous verified prompt
+                    // advance the boundary here; leave other rows uningested until
+                    // the earlier truncated step resolves.
+                    if (
+                        parsed.kind === 'text'
+                        && turn.promptTranscriptText.length > 0
+                        && parsed.text === turn.promptTranscriptText
+                        && partitionTranscriptRequest(
+                            parsed.text,
+                            this.priorTurnUnseenTextCounts(step.step_index, true)
+                        ).kind === 'none'
+                    ) {
+                        turn.promptStepIndex = step.step_index;
+                        this.clearPriorTurnUnseenState();
+                        turn.ingestedUserStepIndices.add(step.step_index);
+                        blockedByInTurnTruncatedStep = false;
+                        turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                    } else if (
+                        !blockedByInTurnTruncatedStep
+                        && parsed.kind === 'empty'
+                        && !this.hasPriorTurnUnseenUnknown(step.step_index, true)
+                        && turn.promptTranscriptText.length === 0
+                        && !this.couldAnyImageSteerOwnStep(turn, step.step_index)
+                    ) {
+                        turn.promptStepIndex = step.step_index;
+                        this.clearPriorTurnUnseenState();
+                        turn.ingestedUserStepIndices.add(step.step_index);
+                        turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                    }
+                    continue;
+                }
+
+                turn.ingestedUserStepIndices.add(step.step_index);
+                turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+                if (parsed.kind === 'invalid') {
+                    continue;
+                }
+                if (parsed.kind === 'empty') {
+                    if (this.consumePriorTurnUnseenUnknown(step.step_index, true)) {
+                        if (
+                            turn.ambiguousPromptStepIndex === null
+                            && turn.promptTranscriptText.length === 0
+                            && !this.couldAnyImageSteerOwnStep(turn, step.step_index)
+                        ) {
+                            turn.ambiguousPromptStepIndex = step.step_index;
+                        }
+                    } else if (
+                        turn.promptTranscriptText.length === 0
+                        && !this.couldAnyImageSteerOwnStep(turn, step.step_index)
+                    ) {
+                        // Only prior image/unknown rows (not non-empty text rows in
+                        // priorTurnUnseenEntries) can produce an empty row.
+                        turn.promptStepIndex = step.step_index;
+                        turn.ambiguousPromptStepIndex = null;
+                        this.clearPriorTurnUnseenState();
+                    }
+                    continue;
+                }
+                // Establish that subsequent rows belong to this turn by seeing
+                // this turn's own prompt row first. A row that matches both an
+                // unresolved prior-turn row and this turn's prompt stays
+                // eligible as `ambiguousPromptStepIndex` until a second prompt
+                // row or unambiguous current-turn steer evidence resolves it.
+                if (this.consumePriorTurnUnseenRow(parsed.text, step.step_index, true)) {
+                    if (
+                        turn.ambiguousPromptStepIndex === null
+                        && turn.promptTranscriptText.length > 0
+                        && parsed.text === turn.promptTranscriptText
+                    ) {
+                        turn.ambiguousPromptStepIndex = step.step_index;
+                    }
+                    continue;
+                }
+                if (
+                    (turn.promptTranscriptText.length > 0 && parsed.text === turn.promptTranscriptText)
+                    || (
+                        turn.promptTranscriptText.length === 0
+                        && this.priorTurnUnseenEntries.length === 0
+                        && !this.couldAnySteerOwnStep(turn, step.step_index)
+                    )
+                ) {
+                    turn.promptStepIndex = step.step_index;
+                    turn.ambiguousPromptStepIndex = null;
+                    this.clearPriorTurnUnseenState();
+                    continue;
+                }
+                if (
+                    turn.ambiguousPromptStepIndex !== null
+                    && !this.hasPriorTurnUnseenUnknown(step.step_index, true)
+                    && partitionTranscriptRequest(
+                        parsed.text,
+                        this.eligibleTranscriptCounts(turn, step.step_index)
+                    ).kind !== 'none'
+                ) {
+                    // This row cannot belong to an unresolved prior turn or be
+                    // this turn's prompt, yet it matches an eligible current-turn
+                    // steer: the earlier ambiguous row was this turn's prompt.
+                    turn.promptStepIndex = turn.ambiguousPromptStepIndex;
+                    turn.ambiguousPromptStepIndex = null;
+                    this.clearPriorTurnUnseenState();
+                    turn.pendingSteerTranscriptRows.push({
+                        stepIndex: step.step_index,
+                        rawText: parsed.text,
+                        demands: null
+                    });
+                }
+                continue;
+            }
+
+            turn.ingestedUserStepIndices.add(step.step_index);
+            if (!blockedByInTurnTruncatedStep) {
+                turn.steerTranscriptCursor = Math.max(turn.steerTranscriptCursor, step.step_index);
+            }
+            if (step.step_index <= turn.promptStepIndex) {
+                continue;
+            }
+            if (parsed.kind === 'empty') {
+                turn.observedPostPromptEmptyStepIndices.push(step.step_index);
+                continue;
+            }
+            if (parsed.kind !== 'text') {
+                continue;
+            }
+            turn.pendingSteerTranscriptRows.push({
+                stepIndex: step.step_index,
+                rawText: parsed.text,
+                demands: null
+            });
+        }
+        this.reconcilePendingSteerTranscriptRows(turn);
+        return this.hasTranscriptWaitingSteer(turn);
     }
 
     private handleUserEcho(text: string): void {
@@ -1920,14 +3485,46 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         // text echoed since it was sent, and the longest match wins when one
         // steer's text contains another's. One chunk may echo several steers,
         // so a match only uses up its own text.
-        const windowSize = turn.unechoedSteers.reduce((size, entry) => Math.max(size, entry.text.length), ECHO_BUFFER_LIMIT);
-        for (const entry of turn.unechoedSteers) {
+        const unechoed = turn.steerSignals.filter((entry) => !entry.echoed);
+        const windowSize = unechoed.reduce((size, entry) => Math.max(size, entry.text.length), ECHO_BUFFER_LIMIT);
+        for (const entry of unechoed) {
             entry.echo = normalizeEcho(`${entry.echo} ${text}`).slice(-windowSize);
         }
+        this.matchBufferedSteerEchoes(turn);
+    }
+
+    /** Matches buffered steer echoes without appending new text (re-run on refusal). */
+    private matchBufferedSteerEchoes(turn: AgyTurn): void {
+        const unechoed = () => turn.steerSignals.filter((entry) => !entry.echoed);
+        const countNonOverlapping = (haystack: string, needle: string): number => {
+            let count = 0;
+            let pos = 0;
+            for (;;) {
+                const found = haystack.indexOf(needle, pos);
+                if (found === -1) return count;
+                count += 1;
+                pos = found + needle.length;
+            }
+        };
         for (;;) {
-            const match = turn.unechoedSteers
+            const pending = unechoed();
+            const match = pending
                 .filter((entry) => {
                     if (!entry.text || !entry.echo.includes(entry.text)) return false;
+                    // When a cancelled/indeterminate steer shares the same echo text
+                    // with another pending steer and fewer echoes have arrived than
+                    // competing steers, ownership is ambiguous: defer echo-based
+                    // commits so we do not commit a dropped steer instead of the
+                    // one agy actually took (transcript reconciliation still sees both).
+                    const competing = pending.filter(
+                        (other) => other.text === entry.text && other.echo.includes(entry.text)
+                    );
+                    if (competing.length > 1 && (turn.aborted || competing.some((other) => other.cancelled))) {
+                        const echoedCount = Math.min(
+                            ...competing.map((other) => countNonOverlapping(other.echo, entry.text))
+                        );
+                        if (echoedCount < competing.length) return false;
+                    }
                     // If every echoed occurrence of this steer could still be part
                     // of a longer pending steer (including a coalesced or partial
                     // image caption), wait until that longer steer's remaining
@@ -1937,7 +3534,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                         const pos = entry.echo.indexOf(entry.text, from);
                         if (pos === -1) return false;
                         const tailLen = entry.echo.length - pos;
-                        const isAmbiguousWithLongerSteer = turn.unechoedSteers.some((other) => {
+                        const isAmbiguousWithLongerSteer = pending.some((other) => {
                             if (other === entry || other.text.length <= entry.text.length) return false;
                             let otherFrom = 0;
                             for (;;) {
@@ -1959,11 +3556,19 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 })
                 .sort((a, b) => b.text.length - a.text.length)[0];
             if (!match) return;
-            for (const entry of turn.unechoedSteers) {
+            for (const entry of pending) {
                 if (entry !== match) entry.echo = normalizeEcho(entry.echo.replace(match.text, ' '));
             }
+            match.echoed = true;
             match.accept();
-            if (turn.unechoedSteers.includes(match)) return;
+            this.settleSteerSignal(turn, match);
+        }
+    }
+
+    /** Drops a steer once both its echo and transcript row are accounted for. */
+    private settleSteerSignal(turn: AgyTurn, entry: AgyTurn['steerSignals'][number]): void {
+        if (entry.echoed && entry.recorded) {
+            turn.steerSignals = turn.steerSignals.filter((other) => other !== entry);
         }
     }
 
@@ -1976,7 +3581,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.forwardAgentMessage(this.showQuestionCard(callMessage));
     }
 
-    private flushDeferredLiveCommandCalls(turn: AgyTurn): void {
+    private flushDeferredLiveCommandCalls(turn: AgyTurn, allowSettledReplaySuppression = false): void {
         if (turn.deferredLiveCommandCalls.size > 0) {
             const pending = [...turn.deferredLiveCommandCalls.values()];
             turn.deferredLiveCommandCalls.clear();
@@ -1984,10 +3589,13 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 this.emitDeferredLiveCommandCall(turn, callMessage);
             }
         }
-        this.reconcileRetainedAmbiguousCompletions(turn);
+        this.reconcileRetainedAmbiguousCompletions(turn, allowSettledReplaySuppression);
     }
 
-    private reconcileRetainedAmbiguousCompletions(turn: AgyTurn | null): void {
+    private reconcileRetainedAmbiguousCompletions(
+        turn: AgyTurn | null,
+        allowSettledReplaySuppression = false
+    ): void {
         const acpSessionId = this.acpSessionId;
         if (!acpSessionId || this.retainedAmbiguousCompletions.length === 0) return;
 
@@ -1996,10 +3604,14 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             progressed = false;
             for (let idx = 0; idx < this.retainedAmbiguousCompletions.length; idx += 1) {
                 const item = this.retainedAmbiguousCompletions[idx]!;
+                if (allowSettledReplaySuppression && turn && item.turnEndedAt === undefined) {
+                    item.turnEndedAt = Date.now();
+                    item.streamedTexts = new Set(turn.streamedTextCounts.keys());
+                }
                 const match = inspectSyntheticBackgroundCommandMatch(
                     this.brainDir,
                     acpSessionId,
-                    this.backgroundCommands,
+                    [...this.backgroundCommands, ...this.settledSyntheticCommands],
                     item.turnStartStepIndex,
                     {
                         liveCallId: item.resultMessage.id,
@@ -2009,6 +3621,46 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     }
                 );
                 if (match.kind === 'matched') {
+                    const settledIdx = this.settledSyntheticCommands.findIndex(
+                        (entry) => entry.callId === match.entry.callId
+                    );
+                    if (settledIdx >= 0) {
+                        const exactTaskMatch = match.entry.taskId !== undefined
+                            && matchesBackgroundTaskId(item.resultMessage.id, match.entry.taskId);
+                        if (!exactTaskMatch) {
+                            if (item.turnEndedAt === undefined) continue;
+                            // An older wakeup completion may already be inside this window.
+                            const steps = readAgyTranscriptStepsAfter(this.brainDir, acpSessionId, item.turnStartStepIndex);
+                            const userIndex = steps.findIndex(step => step.source === 'USER_EXPLICIT' && step.type === 'USER_INPUT');
+                            const responseRecorded = userIndex >= 0 && steps.some((step, index) => index > userIndex
+                                && agyTerminalPlannerEndIndex(steps, index) !== null
+                                && (Boolean(step.tool_calls?.length) || item.streamedTexts?.has(step.content?.trim() ?? ''))
+                            );
+                            if (!responseRecorded && Date.now() - item.turnEndedAt < this.reactiveTimings.maxIdleMs) continue;
+                            if (!responseRecorded) {
+                                this.retainedAmbiguousCompletions.splice(idx, 1);
+                                idx -= 1;
+                                progressed = true;
+                                if (item.callMessage && turn) {
+                                    this.emitDeferredLiveCommandCall(turn, item.callMessage);
+                                } else if (item.callMessage) {
+                                    this.forwardAgentMessage(this.showQuestionCard(item.callMessage));
+                                }
+                                if (turn) {
+                                    turn.generation.observe(item.resultMessage);
+                                    this.trackOpenCommand(turn, item.resultMessage, false);
+                                }
+                                this.forwardAgentMessage(this.showQuestionCard(item.resultMessage));
+                                continue;
+                            }
+                        }
+                        this.retainedAmbiguousCompletions.splice(idx, 1);
+                        idx -= 1;
+                        progressed = true;
+                        if (turn) turn.corroboratedSyntheticMatches += 1;
+                        this.settledSyntheticCommands.splice(settledIdx, 1);
+                        continue;
+                    }
                     this.retainedAmbiguousCompletions.splice(idx, 1);
                     idx -= 1;
                     progressed = true;
@@ -2049,8 +3701,15 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     ): { message: AgentMessage; suppressForward: boolean; skipTracking?: boolean } {
         if ((message.type === 'tool_call' || message.type === 'tool_result') && this.syntheticCallAliases.has(message.id)) {
             const syntheticId = this.syntheticCallAliases.get(message.id)!;
+            const settledIdx = this.settledSyntheticCommands.findIndex((entry) => entry.callId === syntheticId);
             if (message.type === 'tool_result') {
                 this.syntheticCallAliases.delete(message.id);
+                if (settledIdx >= 0) {
+                    this.settledSyntheticCommands.splice(settledIdx, 1);
+                }
+            }
+            if (settledIdx >= 0) {
+                return { message: { ...message, id: syntheticId }, suppressForward: true, skipTracking: true };
             }
             return { message: { ...message, id: syntheticId }, suppressForward: message.type === 'tool_call' };
         }
@@ -2070,10 +3729,14 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             const nativeArgs = message.nativeArgs && typeof message.nativeArgs === 'object' && !Array.isArray(message.nativeArgs)
                 ? (message.nativeArgs as Record<string, unknown>)
                 : undefined;
+            const aliasedCallIds = new Set(this.syntheticCallAliases.values());
             const match = inspectSyntheticBackgroundCommandMatch(
                 this.brainDir,
                 acpSessionId,
-                this.backgroundCommands,
+                [
+                    ...this.backgroundCommands,
+                    ...this.settledSyntheticCommands.filter((entry) => !aliasedCallIds.has(entry.callId))
+                ],
                 turn.turnStartStepIndex,
                 { liveCallId: message.id, nativeArgs, callStatus: message.status }
             );
@@ -2082,7 +3745,14 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 turn.commandArrivalOrder = turn.commandArrivalOrder.filter((id) => id !== message.id);
                 turn.corroboratedSyntheticMatches += 1;
                 this.syntheticCallAliases.set(message.id, match.entry.callId);
-                return { message: { ...message, id: match.entry.callId }, suppressForward: true };
+                const isAlreadySettled = this.settledSyntheticCommands.some(
+                    (entry) => entry.callId === match.entry.callId
+                );
+                return {
+                    message: { ...message, id: match.entry.callId },
+                    suppressForward: true,
+                    ...(isAlreadySettled ? { skipTracking: true } : {})
+                };
             }
             if (match.kind === 'ambiguous') {
                 turn.deferredLiveCommandCalls.set(message.id, message);
@@ -2109,7 +3779,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 const match = inspectSyntheticBackgroundCommandMatch(
                     this.brainDir,
                     acpSessionId,
-                    this.backgroundCommands,
+                    [...this.backgroundCommands, ...this.settledSyntheticCommands],
                     turn.turnStartStepIndex,
                     {
                         liveCallId: message.id,
@@ -2119,6 +3789,25 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     }
                 );
                 if (match.kind === 'matched') {
+                    const settledIdx = this.settledSyntheticCommands.findIndex(
+                        (entry) => entry.callId === match.entry.callId
+                    );
+                    if (settledIdx >= 0) {
+                        const exactTaskMatch = match.entry.taskId !== undefined
+                            && matchesBackgroundTaskId(message.id, match.entry.taskId);
+                        if (exactTaskMatch) {
+                            turn.corroboratedSyntheticMatches += 1;
+                            this.settledSyntheticCommands.splice(settledIdx, 1);
+                            return { message: { ...message, id: match.entry.callId }, suppressForward: true, skipTracking: true };
+                        }
+                        this.retainedAmbiguousCompletions.push({
+                            turnStartStepIndex: turn.turnStartStepIndex,
+                            callMessage: deferredCall,
+                            resultMessage: message,
+                            nativeArgs
+                        });
+                        return { message, suppressForward: true, skipTracking: true };
+                    }
                     turn.corroboratedSyntheticMatches += 1;
                     this.nativeToolNames.set(match.entry.callId, 'run_command');
                     return { message: { ...message, id: match.entry.callId }, suppressForward: false };
@@ -2141,29 +3830,13 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         return { message, suppressForward: false };
     }
 
-    private forwardContextUsage(usage: UsageMessage): void {
-        if (usage.contextTokens === undefined && usage.contextWindow === undefined) return;
-        const key = JSON.stringify([this.acpSessionId, usage.contextTokens ?? null, usage.contextWindow ?? null]);
-        if (key === this.lastContextUsageKey) return;
-        this.lastContextUsageKey = key;
-        // Context occupancy is not another billable request: zero token totals
-        // let clients update the context indicator while the hub ignores it for billing.
-        const converted = convertAgentMessage({
-            type: 'usage',
-            inputTokens: 0,
-            outputTokens: 0,
-            contextTokens: usage.contextTokens,
-            contextWindow: usage.contextWindow
-        }, this.currentModelId);
-        if (converted) this.session.sendAgentMessage(converted);
-    }
-
     private handleTurnUpdate(turn: AgyTurn, message: AgentMessage): void {
         switch (message.type) {
             case 'usage':
                 this.forwardContextUsage(message);
-                if (hasBillableAgyUsage(message)) {
+                if (hasProcessedUsage(message) || !hasContextFields(message)) {
                     turn.usage = addAgyUsage(turn.usage, message);
+                    turn.requests[0]!.usage = addAgyUsage(turn.requests[0]!.usage, message);
                 }
                 return;
             case 'turn_complete':
@@ -2277,8 +3950,16 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         if (message.type === 'tool_call' && message.nativeName === 'run_command' && message.status === 'in_progress') {
             turn.openCommands.add(message.id);
             turn.bgTaskDescriptions.set(message.id, backgroundTaskDescription(message));
+            const rawCommandLine = message.nativeArgs && typeof message.nativeArgs === 'object'
+                && !Array.isArray(message.nativeArgs)
+                ? (message.nativeArgs as { CommandLine?: unknown }).CommandLine
+                : undefined;
+            if (typeof rawCommandLine === 'string' && rawCommandLine.trim().length > 0) {
+                turn.bgCommandLines.set(message.id, rawCommandLine);
+            }
         } else if (message.status !== 'in_progress') {
             turn.openCommands.delete(message.id);
+            turn.bgCommandLines.delete(message.id);
             const bgIdx = this.backgroundCommands.findIndex((entry) => entry.callId === message.id);
             if (bgIdx >= 0) this.backgroundCommands.splice(bgIdx, 1);
             this.noteBackgroundTaskSettled(message.id);
@@ -2329,15 +4010,63 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     }
 
     /**
+     * Settles any open background commands whose completion `SYSTEM_MESSAGE` or
+     * `manage_task` kill already landed in `transcript.jsonl` up to `maxStepIndex`
+     * without an accompanying live ACP update (for instance after `parked_on_tool`
+     * reattach, user preemption, or `timed_out`).
+     */
+    private settleTranscriptBackgroundCommands(maxStepIndex?: number, recordReplayDedup = false): void {
+        const acpSessionId = this.acpSessionId;
+        if (!acpSessionId || this.backgroundCommands.length === 0) return;
+
+        const syntheticByCallId = new Map(
+            this.backgroundCommands
+                .filter((entry) => entry.synthetic)
+                .map((entry) => [entry.callId, entry] as const)
+        );
+        const settled = settleCompletedBackgroundCommandsFromTranscript(
+            this.brainDir,
+            acpSessionId,
+            this.backgroundCommands,
+            maxStepIndex
+        );
+        if (settled.length === 0) return;
+
+        for (const item of settled) {
+            if (recordReplayDedup && item.taskId) {
+                this.settledReplayTaskIds.add(item.taskId);
+            }
+            const syntheticEntry = syntheticByCallId.get(item.callId);
+            if (
+                recordReplayDedup
+                && syntheticEntry
+                && !this.settledSyntheticCommands.some((entry) => entry.callId === syntheticEntry.callId)
+            ) {
+                this.settledSyntheticCommands.push(syntheticEntry);
+            }
+            if (item.toolResult) {
+                this.noteSettledFromTranscript(item.taskId);
+                if (!this.nativeToolNames.has(item.callId)) {
+                    this.nativeToolNames.set(item.callId, 'run_command');
+                }
+                this.forwardAgentMessage(this.showQuestionCard(item.toolResult));
+            }
+        }
+        this.retireSettledBackgroundTasks();
+    }
+
+    /**
      * Registers background commands the transcript shows as still running but
      * the indicator does not know yet: a completed reactive wakeup can start
      * another background command while no ACP turn is open, so
      * closeBackgroundCommands never sees it. Mirrors that registration — the
      * command line as the description — and emits the complete snapshot.
      */
-    private registerTranscriptBackgroundTasks(): void {
+    private registerTranscriptBackgroundTasks(excludedCallIds?: ReadonlySet<string>): void {
         let changed = false;
         for (const entry of this.backgroundCommands) {
+            if (entry.dismissedFromIndicator) continue;
+            if (excludedCallIds?.has(entry.callId)) continue;
             if (this.activeBgTasks.has(entry.callId)) continue;
             const description = typeof entry.commandLine === 'string' && entry.commandLine.trim().length > 0
                 ? entry.commandLine
@@ -2355,9 +4084,51 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.emitBackgroundTasksSnapshot();
     }
 
+    /**
+     * Forwards ACP `usage_update` context snapshots as zero-token `token_count`
+     * events so the composer status bar displays context window usage without
+     * double-counting processed tokens (which hub indexes from `round-summary`).
+     */
+    private forwardContextUsage(message: AgentMessage): void {
+        if (message.type !== 'usage' || !hasContextUsage(message)) return;
+        const contextTokens = message.contextTokens!;
+        const model = this.currentModelId;
+        const reportedWindow = typeof message.contextWindow === 'number'
+            && Number.isFinite(message.contextWindow)
+            && message.contextWindow > 0
+            ? message.contextWindow
+            : undefined;
+        // Reuse the last positive window for a used-only update on the same
+        // session and model so the composer does not drop the limit/percentage.
+        const contextWindow = reportedWindow
+            ?? (this.lastContextUsage?.model === model ? this.lastContextUsage.contextWindow : undefined);
+        const unchanged = this.lastContextUsage !== null
+            && this.lastContextUsage.contextTokens === contextTokens
+            && this.lastContextUsage.contextWindow === contextWindow
+            && this.lastContextUsage.model === model;
+        if (unchanged && this.messagesSinceContextUsage < CONTEXT_USAGE_REEMIT_AFTER_MESSAGES) {
+            return;
+        }
+        this.lastContextUsage = { contextTokens, contextWindow, model };
+        this.messagesSinceContextUsage = 0;
+        this.forwardAgentMessage({
+            type: 'usage',
+            inputTokens: 0,
+            outputTokens: 0,
+            contextTokens,
+            ...(contextWindow !== undefined ? { contextWindow } : {})
+        });
+    }
+
     private forwardAgentMessage(message: AgentMessage): void {
         const converted = convertAgentMessage(this.toCanonicalToolMessage(message), this.currentModelId);
-        if (converted) this.session.sendAgentMessage(converted);
+        if (converted) {
+            this.session.sendAgentMessage(converted);
+            const isLiveSnapshot = (message.type === 'text' || message.type === 'reasoning') && message.live === true;
+            if (converted.type !== 'token_count' && !isLiveSnapshot) {
+                this.messagesSinceContextUsage += 1;
+            }
+        }
 
         switch (message.type) {
             case 'text':
@@ -2458,6 +4229,46 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         timer.unref?.();
     }
 
+    /**
+     * agy can record its final reply as DONE yet never answer `session/prompt`
+     * (google-antigravity/antigravity-cli#1041, #1916), and it ignores
+     * `session/cancel` then. Once agy's transcript shows that end and agy has
+     * been silent for a while, the turn is closed by stopping agy; the next
+     * prompt resumes the conversation.
+     */
+    private watchStalledTurn(turn: AgyTurn, backend: AcpSdkBackend, acpSessionId: string): () => void {
+        const stalled = (): boolean => {
+            if (this.turn !== turn || this.backend !== backend || turn.aborted) return false;
+            // Until agy has the prompt, the transcript still ends in the previous reply.
+            if (turn.sentAt === null) return false;
+            if (Date.now() - Math.max(turn.sentAt, backend.getLastSessionUpdateAt()) < this.stalledTurnMs) return false;
+            if (turn.steers.length > 0) return false;
+            if (this.permissionHandler?.hasPendingRequests() || !backend.isPromptRequestInFlight()) return false;
+            // Commands are judged by the transcript alone: agy may record their end only there.
+            return isAgyTurnDoneInTranscript(readAgyTranscriptStepsAfter(this.brainDir, acpSessionId, -1), turn.turnStartStepIndex);
+        };
+        const timer = setInterval(() => {
+            try {
+                if (!stalled()) return;
+            } catch (error) {
+                logger.debug('[agy-acp] stalled-turn check failed', error);
+                return;
+            }
+            clearInterval(timer);
+            logger.warn('[agy-acp] agy finished its reply but did not end the turn; restarting it');
+            this.session.sendSessionEvent({
+                type: 'message',
+                message: 'Antigravity finished but did not end the turn; restarting it.'
+            });
+            turn.stalled = true;
+            turn.stalledLive = this.usesLiveWakeupRendering();
+            this.backendLost = true;
+            void this.retireBackend(backend);
+        }, Math.min(this.stalledTurnMs, 5_000));
+        timer.unref?.();
+        return () => clearInterval(timer);
+    }
+
     private restartIfCancelIgnored(backend: AcpSdkBackend, turn: AgyTurn): void {
         // Measured on agy's answers: HAPI's own wait for late output after
         // them must not count as agy ignoring the cancel.
@@ -2471,6 +4282,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 message: 'Antigravity did not stop; restarting it.'
             });
             this.backendLost = true;
+            this.reconcileSteerTranscriptSafely(turn);
             for (const abandon of turn.abandonSteers) abandon();
             turn.releaseSteerWait();
             void this.retireBackend(backend);
@@ -2491,6 +4303,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         const timer = setTimeout(() => {
             if (answered || this.turn !== turn || this.backend !== backend) return;
             logger.warn('[agy-acp] agy did not answer a steer after cancel; dropping it');
+            this.reconcileSteerTranscriptSafely(turn);
             for (const abandon of turn.abandonSteers) abandon();
             this.backendLost = true;
             turn.releaseSteerWait();
@@ -2503,6 +4316,23 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         const hadTurn = this.turn !== null || this.reactiveWakeupAbort !== null;
         await this.cancelActiveTurn();
         this.clearBackgroundTasksSnapshot();
+        if (this.shouldExit) {
+            this.backgroundCommands.length = 0;
+            this.settledSyntheticCommands.length = 0;
+            this.settledReplayTaskIds.clear();
+            this.deferredTruncatedSystemSteps.clear();
+            this.retainedAmbiguousCompletions.length = 0;
+            this.syntheticCallAliases.clear();
+        } else {
+            // Stopping a turn or aborting while idle clears the indicator and
+            // transient turn-local replay state while retaining prior background
+            // command correlation so late completions still settle their original
+            // Bash cards without re-surfacing in future running-task snapshots.
+            for (const entry of this.backgroundCommands) {
+                entry.dismissedFromIndicator = true;
+            }
+            this.syntheticCallAliases.clear();
+        }
         this.abortController.abort();
         this.abortController = new AbortController();
         if (hadTurn) {
@@ -2552,16 +4382,14 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         // returns, so the turn must put its prompt back or confirm it first;
         // a stuck agy only delays that by the bound.
         if (turnSettled) {
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            await Promise.race([
-                turnSettled,
-                new Promise<void>((resolve) => { timer = setTimeout(resolve, this.killSettleMs); })
-            ]);
-            clearTimeout(timer);
+            await waitForAcpShutdownSettlement(turnSettled, this.killSettleMs);
         }
     }
 
     protected async cleanup(): Promise<void> {
+        this.settledSyntheticCommands.length = 0;
+        this.settledReplayTaskIds.clear();
+        this.deferredTruncatedSystemSteps.clear();
         this.clearAbortHandlers(this.session.client.rpcHandlerManager);
         this.session.client.rpcHandlerManager.registerHandler(RPC_METHODS.SteerQueuedMessage, async () => ({
             steered: false,

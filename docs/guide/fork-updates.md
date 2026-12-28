@@ -4,6 +4,60 @@ This page records upstream synchronization and deployment of the local extension
 in this fork. Build from source to include them; see
 [deployment](./deployment.md#upgrading-a-source-build-with-pm2).
 
+## 2026-12-28: upstream main through v0.37.5
+
+Merged [upstream main at `fbea6675`](https://github.com/tiann/hapi/commit/fbea66759e48755782aeed47a2b41547a39bd30c)
+into `android-session-parity` from local tip `254c9af3`. This includes the
+198 upstream commits since v0.37.2, the v0.37.3–v0.37.5 releases and the
+subsequent Claude plugin status-line and peer-reply updates. The previous tip
+is retained at `backup/pre-upstream-v0.37.5-20261228`.
+
+All 92 files added locally relative to v0.37.2 remain. The merge preserves
+the local extensions and both histories. This is a local source merge;
+no push, service deployment or Android Actions run was performed.
+
+### Integrated changes
+
+| Area | Result |
+| --- | --- |
+| Antigravity | Native Auto/Plan, eager MCP loading, conversation-scoped approvals, question cards, background-task settlement, steering and native usage recovery remain. URL-safe ACP request IDs retain the distinction between a first approval and a fresh resource/review request. Peer discovery includes `search_peers`, with upstream runtime-version gating and the runner opt-out. Slow quota reads coexist with credential-bound native observations and isolated late replies. |
+| Delivery and history | Claude retains UUID/native-echo confirmation and explicit handling of uncertain delivery while adopting resume protection, plugin status lines and per-steer statistics. OpenCode retains its native-inbox version gate and model equivalence. Grok steering and durable hub peer receipts are integrated with the local dispatching state and lifecycle recovery. |
+| Web | Local grouping, pins, search, scheduling, references, math and media actions remain alongside machine filters, keyboard navigation, long-paste attachments, peer-reply cards and the upstream rendering improvements. Unresolved Antigravity models continue to show all labeled quota groups. Ukrainian includes the local pending-steer state. |
+| Android | Native reference editing, selection/focus, scheduling, workspace/file return actions, gallery and media playback, notification reception and HTTP pairing remain. Upstream terminals, agent PTY, export, status/team panels, outline search, attachment ordering, scratchlist promotion, network recovery and model/effort catalogs are integrated. Attachment paste reaches the native reference editor; outline labels retain untranslated user text. |
+| Distribution | Only the existing Android APK workflow remains. Its workflow, signing helper and public certificate fingerprint are unchanged, preserving the fixed signing identity and increasing version-code sequence. The fork's AGENTS.md restrictions are retained. |
+
+### Verification
+
+Checks used **Bun 1.4.4**, isolated HAPI homes/databases and temporary local
+servers. Full-suite results and focused reruns cover the final source; passing
+checks were reused where their code and dependencies were unchanged.
+
+| Check | Result |
+| --- | --- |
+| Dependencies and types | Frozen lockfile installation passed. CLI, Web, hub and relay typechecks passed. |
+| CLI | All merge-related failures were resolved. Full and focused runs account for 7,305 passing tests and 55 skipped cases. Four difftastic tests remain limited by this host's glibc, as described below. |
+| Hub, Web, shared and relay | 3,049 / 6,327 / 806 / 118 passed across full and focused runs. Hub skipped three optional real-agent cases; Web retained one expected failure. |
+| Runner integration | 25 passed, one skipped. The runner's version-mismatch scenario finished before the wire-contract runs. |
+| Claude wire contract | 19 scenario goldens regenerated and all 51 tests passed. An initial compact recording differed; the checked baseline then matched five consecutive diagnostic recordings. Local startup/steering state remains explicit in the goldens. |
+| Fixtures | Regenerated 100 chat, 14 SSE, 15 pagination and 14 receipt cases plus the mode catalog at fixture version 2, including the local Antigravity cases. |
+| Browser | 286 Chromium scenarios passed. Thirteen export/download scenarios stop at `download.saveAs: canceled`; the same cancellation reproduces on a standalone one-button page with no HAPI code, including without revoking its Blob URL. A focused rerun reproduced the limitation. |
+| Production build | CLI, Web, PWA service worker, embedded assets, hub and the documentation site passed with `NODE_ENV=production`. |
+| Android static inspection | Reviewed API implementations, test doubles, callbacks and conflict resolutions. No new parser errors remain relative to the two parent sources; known parser limitations were inspected separately. All four locales have 1,131 matching resource keys, valid XML, matching placeholders and no duplicate names. Resource references resolve; duplicate declarations and the duplicate Pi selection field were reconciled. |
+
+The unchanged difftastic binary requires `GLIBC_2.32`, `GLIBC_2.33` and
+`GLIBC_2.34`; this host provides glibc 2.31. Three Cursor file-permission cases
+initially failed because root bypasses mode bits; all 44 cases in that file
+passed after removing DAC override capabilities from the test process. The
+CLI suite and browser suite are therefore not reported as wholly green on
+this host.
+
+No Android SDK/JDK/Gradle setup, compilation, unit tests, lint, APK assembly or
+emulators ran on this service host. Android compilation, unit/lint and native
+fixture conformance still require the retained remote workflow or a designated
+build machine. The added native-editor paste regression is an instrumentation
+source check only here; device behavior and iOS native builds/tests remain
+unverified.
+
 ## 2026-12-05: upstream v0.37.2
 
 Merged [upstream v0.37.2](https://github.com/tiann/hapi/releases/tag/v0.37.2)
