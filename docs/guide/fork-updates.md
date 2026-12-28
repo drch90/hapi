@@ -13,8 +13,9 @@ subsequent Claude plugin status-line and peer-reply updates. The previous tip
 is retained at `backup/pre-upstream-v0.37.5-20261228`.
 
 All 92 files added locally relative to v0.37.2 remain. The merge preserves
-the local extensions and both histories. This is a local source merge;
-no push, service deployment or Android Actions run was performed.
+the local extensions and both histories. The merge and Android follow-up
+fixes were pushed; Android APK run 84 passed on `2d9ee601`, as recorded
+below. No production hub or runner was restarted.
 
 ### Integrated changes
 
@@ -43,6 +44,7 @@ checks were reused where their code and dependencies were unchanged.
 | Browser | 286 Chromium scenarios passed. Thirteen export/download scenarios stop at `download.saveAs: canceled`; the same cancellation reproduces on a standalone one-button page with no HAPI code, including without revoking its Blob URL. A focused rerun reproduced the limitation. |
 | Production build | CLI, Web, PWA service worker, embedded assets, hub and the documentation site passed with `NODE_ENV=production`. |
 | Android static inspection | Reviewed API implementations, test doubles, callbacks and conflict resolutions. No new parser errors remain relative to the two parent sources; known parser limitations were inspected separately. All four locales have 1,131 matching resource keys, valid XML, matching placeholders and no duplicate names. Resource references resolve; duplicate declarations and the duplicate Pi selection field were reconciled. |
+| Android remote preflight and APK | [Actions run 84](https://github.com/drch90/hapi/actions/runs/52311134769) passed on `2d9ee601`: app, unit-test and instrumentation-test sources compiled; all 645 protocol, 390 data and 1,636 app tests passed. Lint passed with 147 warnings and no errors. APK assembly, identity, version code 84 and fixed certificate verification passed before upload. |
 
 The unchanged difftastic binary requires `GLIBC_2.32`, `GLIBC_2.33` and
 `GLIBC_2.34`; this host provides glibc 2.31. Three Cursor file-permission cases
@@ -53,10 +55,32 @@ this host.
 
 No Android SDK/JDK/Gradle setup, compilation, unit tests, lint, APK assembly or
 emulators ran on this service host. Android compilation, unit/lint and native
-fixture conformance still require the retained remote workflow or a designated
-build machine. The added native-editor paste regression is an instrumentation
-source check only here; device behavior and iOS native builds/tests remain
-unverified.
+fixture conformance ran in the retained remote workflow after the operator
+requested a push and APK build. Instrumentation sources, including the
+native-editor paste regression, compiled without device execution. Android
+device behavior and iOS native builds/tests remain unverified.
+
+### Android APK
+
+Run 84 produced the
+[signed APK artifact](https://github.com/drch90/hapi/actions/runs/52311134769/artifacts/18056053010)
+from `2d9ee601`, with version **0.37.5-dev.2d9ee601** and version code **84**.
+It retains `run.hapi.companion` and the fixed signing certificate, allowing an
+update over earlier APKs with that signing identity. The archive contains
+`app-debug.apk` and `signing.json` and is retained until January 4, 2027.
+The downloaded archive matches GitHub's published digest; the APK hash and
+certificate in its signing report match the downloaded APK and committed
+public certificate fingerprint.
+
+Remote preflight exposed integration issues beyond static inspection:
+the SSE token-refresh guard needed to honor the local background notification
+lease, the outline and session menu retained stale state references, media
+instrumentation calls needed named callbacks, and the new timeout dispatcher
+overrode the local 165-second resume budget. The fixes also preserve outline
+paging while pausing tail-following. Tests now exercise HTTP fallback
+round-trips and wait for server confirmation of Pi, OpenCode and Cursor
+configuration changes. These changes are in `b831435e`, `9af47591`,
+`d3a5614b` and `2d9ee601`; runs 80–83 never assembled or uploaded an APK.
 
 ## 2026-12-05: upstream v0.37.2
 
