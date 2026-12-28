@@ -799,6 +799,42 @@ class SseEngineTest {
     }
 
     @Test
+    fun `backgrounding during token refresh keeps the global notification lease but suspends sessions`() = runTest {
+        val transport = FakeSseTransport()
+        val tokenGate = CompletableDeferred<String?>()
+        val engine = SseEngine(
+            baseUrl = "https://hub.example.com",
+            transport = transport,
+            tokenProvider = { tokenGate.await() },
+            scope = backgroundScope,
+            nowMs = { testScheduler.currentTime },
+            random = ZeroRandom,
+        )
+        val sessionKey = SseSubscriptionKey.Session("chat")
+        engine.setBackgroundReceptionEnabled(true)
+        engine.subscribe(SseSubscriptionKey.Global)
+        engine.subscribe(sessionKey)
+        runCurrent()
+
+        engine.setLifecycleForeground(false)
+        tokenGate.complete("jwt-delayed")
+        runCurrent()
+
+        val globalConnection = transport.opened.tryReceive().getOrThrow()
+        assertContains(globalConnection.url, "all=true")
+        assertContains(globalConnection.url, "visibility=hidden")
+        assertTrue(transport.opened.tryReceive().isFailure)
+        assertEquals(ConnectionState.Phase.Suspended, engine.connectionState(sessionKey).value.phase)
+
+        engine.setLifecycleForeground(true)
+        runCurrent()
+        val sessionConnection = transport.opened.tryReceive().getOrThrow()
+        assertContains(sessionConnection.url, "sessionId=chat")
+        assertContains(sessionConnection.url, "visibility=visible")
+        assertTrue(transport.opened.tryReceive().isFailure)
+    }
+
+    @Test
     fun `backgrounding during slow token fetch defers opening a new SSE socket until foreground`() = runTest {
         val transport = FakeSseTransport()
         val tokenGate = kotlinx.coroutines.CompletableDeferred<String?>()

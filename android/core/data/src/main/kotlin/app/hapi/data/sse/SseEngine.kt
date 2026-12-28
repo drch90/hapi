@@ -313,12 +313,12 @@ class SseEngine(
                 attempt = backoffThenAwaitConnectivity(key, attempt)
                 continue
             }
-            // If the app backgrounded while token refresh was in flight, defer
-            // opening a new socket until foreground returns so we never connect
-            // with stale hidden visibility or burn background connects.
-            if (!foreground.value) {
+            // Recheck lifecycle eligibility after a suspended token refresh.
+            // Only the global subscription's notification lease allows a new
+            // socket while backgrounded; session subscriptions still wait.
+            if (!canRun(key)) {
                 publishState(sub, ConnectionState.Phase.Backoff)
-                awaitForeground()
+                awaitConnectivity(key)
                 continue
             }
 
