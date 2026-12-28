@@ -155,12 +155,14 @@ class HapiApiTest {
     }
 
     @Test
-    fun `startup requests outlast hub budgets without changing ordinary request timeouts`() = runBlocking {
+    fun `resume requests outlast hub startup budgets without changing ordinary request timeouts`() = runBlocking {
         val timeouts = mutableListOf<Int>()
+        val callTimeouts = mutableListOf<Long>()
         val client = OkHttpClient.Builder()
             .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
             .addInterceptor { chain ->
                 timeouts.add(chain.readTimeoutMillis())
+                callTimeouts.add(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(chain.call().timeout().timeoutNanos()))
                 chain.proceed(chain.request())
             }.build()
         try {
@@ -170,7 +172,9 @@ class HapiApiTest {
             server.enqueue(ok("""{"type":"success","sessionId":"s2"}"""))
             api.spawnSession("m1", SpawnSessionRequest("/workspace", agent = "claude"))
             assertTrue(timeouts[0] > 60_000 + 15_000 + 60_000)
+            assertTrue(callTimeouts[0] > 60_000 + 15_000 + 60_000)
             assertEquals(60_000, timeouts[1])
+            assertEquals(30_000L, callTimeouts[1])
         } finally {
             client.connectionPool.evictAll()
             client.dispatcher.executorService.shutdown()

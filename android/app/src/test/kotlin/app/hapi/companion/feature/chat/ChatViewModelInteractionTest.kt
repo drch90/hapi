@@ -124,6 +124,7 @@ private class InteractionSessionStore : SessionDetailStore {
 
     private val details = MutableStateFlow<Map<String, Session>>(emptyMap())
     var detailToLoad: Session? = null
+    var detailLoadGate: CompletableDeferred<Unit>? = null
     val calls = MutableStateFlow<List<String>>(emptyList())
 
     private fun record(call: String) {
@@ -141,6 +142,7 @@ private class InteractionSessionStore : SessionDetailStore {
 
     override suspend fun loadSessionDetail(sessionId: String): Session {
         record("loadDetail:$sessionId")
+        detailLoadGate?.await()
         val session = detailToLoad ?: throw RuntimeException("no scripted detail")
         details.value = details.value + (sessionId to session.copy(id = sessionId))
         return session
@@ -2591,8 +2593,14 @@ class ChatViewModelInteractionTest {
         // The fork retains in-session model selection alongside live effort options.
         assertTrue(config.modelOptions.orEmpty().any { it.value == "qwen3-coder" })
 
+        val confirmation = CompletableDeferred<Unit>()
+        harness.sessionStore.detailLoadGate = confirmation
+        harness.sessionStore.detailToLoad = harness.sessionStore.currentDetail(IX_SESSION)!!.copy(modelReasoningEffort = "high")
         harness.viewModel.setEffort("high")
         harness.api.configCalls.first { "modelReasoningEffort:high" in it }
+        assertNull(harness.sessionStore.currentDetail(IX_SESSION)?.modelReasoningEffort)
+        confirmation.complete(Unit)
+        harness.sessionStore.sessionDetail(IX_SESSION).first { it?.modelReasoningEffort == "high" }
         assertEquals("high", harness.sessionStore.currentDetail(IX_SESSION)?.modelReasoningEffort)
     }
 
@@ -2834,8 +2842,14 @@ class ChatViewModelInteractionTest {
         assertEquals(listOf("off", "minimal", "low", "medium", "high"), config.effortOptions?.map { it.value })
 
         // Tapping the selected level posts null (pi toggle-off, web parity).
+        val confirmation = CompletableDeferred<Unit>()
+        harness.sessionStore.detailLoadGate = confirmation
+        harness.sessionStore.detailToLoad = piDetail.copy(effort = null)
         harness.viewModel.setEffort(null)
         harness.api.configCalls.first { "effort:null" in it }
+        assertEquals("high", harness.sessionStore.currentDetail(IX_SESSION)?.effort)
+        confirmation.complete(Unit)
+        harness.sessionStore.sessionDetail(IX_SESSION).first { it != null && it.effort == null }
         assertNull(harness.sessionStore.currentDetail(IX_SESSION)?.effort)
     }
 
@@ -2877,8 +2891,14 @@ class ChatViewModelInteractionTest {
             SessionConfigSections.cursorVariantSelected(config.model, group.variants),
         )
 
+        val confirmation = CompletableDeferred<Unit>()
+        harness.sessionStore.detailLoadGate = confirmation
+        harness.sessionStore.detailToLoad = cursorDetail.copy(model = "composer-2.5-high-fast")
         harness.viewModel.setModel("composer-2.5-high-fast")
         harness.api.configCalls.first { "model:composer-2.5-high-fast" in it }
+        assertEquals("composer-2.5[fast=true]", harness.sessionStore.currentDetail(IX_SESSION)?.model)
+        confirmation.complete(Unit)
+        harness.sessionStore.sessionDetail(IX_SESSION).first { it?.model == "composer-2.5-high-fast" }
         assertEquals("composer-2.5-high-fast", harness.sessionStore.currentDetail(IX_SESSION)?.model)
     }
 

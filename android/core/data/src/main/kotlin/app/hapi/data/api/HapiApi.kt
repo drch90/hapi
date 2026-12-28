@@ -245,6 +245,8 @@ class HapiApi internal constructor(
         MESSAGES,
         /** Archive endpoints (120 s). */
         ARCHIVE,
+        /** Resume includes spawn, active and ready waits (165 s). */
+        RESUME,
         /** Visibility heartbeats (5 s). */
         VISIBILITY,
         /** Large uploads / voice transcription (exempt from callTimeout). */
@@ -258,6 +260,7 @@ class HapiApi internal constructor(
     ): Pair<OkHttpClient, Long?> = when (tier) {
         CallTimeoutTier.MESSAGES -> messagesClient to callTimeouts.messagesMs
         CallTimeoutTier.ARCHIVE -> archiveClient to callTimeouts.archiveMs
+        CallTimeoutTier.RESUME -> sessionResumeClient to sessionResumeClient.callTimeoutMillis.toLong()
         CallTimeoutTier.VISIBILITY -> visibilityClient to callTimeouts.visibilityMs
         CallTimeoutTier.EXEMPT -> exemptClient to null
         CallTimeoutTier.DEFAULT -> {
@@ -596,7 +599,7 @@ class HapiApi internal constructor(
             "POST",
             url("api", "sessions", sessionId, "resume").build(),
             ResumeSessionRequest(permissionMode).toJsonBody(),
-            client = sessionResumeClient,
+            tier = CallTimeoutTier.RESUME,
         )
 
     /** `GET /api/sessions/:id/cursor-chat-store` — Cursor reopen-gate probe (see [ChatSessionApi]). */

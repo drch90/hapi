@@ -128,27 +128,25 @@ class HubRegistryTest {
             registry.state.value.profiles,
         )
 
-        // Parse comma-separated input (including bare host:port without scheme) and persist.
+        // Keep the fork's HTTP support while normalizing HTTPS defaults and duplicates.
+        val expectedFallbacks = listOf("https://backup1.example.com:8443", "https://backup2.example.com", "http://lan.example")
         val parsed = HubRegistry.parseFallbackUrlsInput(
-            "backup1.example.com:8443, https://backup2.example.com/, http://insecure.drop, backup1.example.com:8443"
+            "backup1.example.com:8443, https://backup2.example.com/, http://lan.example/, backup1.example.com:8443, ftp://unsupported.example"
         )
-        assertEquals(
-            listOf("https://backup1.example.com:8443", "https://backup2.example.com"),
-            parsed,
-        )
+        assertEquals(expectedFallbacks, parsed)
 
         val stored = registry.setFallbackUrls(
             "https://hub.example.com",
             listOf("https://hub.example.com") + parsed,
         )
-        assertEquals(listOf("https://backup1.example.com:8443", "https://backup2.example.com"), stored)
+        assertEquals(expectedFallbacks, stored)
         // Primary identity & activeHubUrl are preserved.
         assertEquals("https://hub.example.com", registry.activeHubUrl)
         assertEquals(
             HubProfile(
                 id = "https://hub.example.com",
                 primaryUrl = "https://hub.example.com",
-                fallbackUrls = listOf("https://backup1.example.com:8443", "https://backup2.example.com"),
+                fallbackUrls = expectedFallbacks,
             ),
             registry.state.value.activeProfile,
         )
