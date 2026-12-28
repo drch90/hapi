@@ -188,11 +188,6 @@ internal fun ChatScreen(
     var configSheetOpen by remember { mutableStateOf(false) }
     var archiveDialogOpen by remember { mutableStateOf(false) }
     var location by remember { mutableStateOf<Pair<String, Long>?>(null) }
-    DisposableEffect(outlineOpen) {
-        if (outlineOpen) { readingState.followsTail = false; viewModel.beginInspection() }
-        onDispose { if (outlineOpen) viewModel.setTranscriptVisible(true) }
-    }
-    LaunchedEffect(jumpToken) { outlineOpen = false; location = null }
     val actionSummary by viewModel.actionSummary.collectAsState()
     val allSessions by viewModel.allSessions.collectAsState()
     val machines by viewModel.machines.collectAsState()
@@ -214,6 +209,7 @@ internal fun ChatScreen(
     var exportDialogOpen by rememberSaveable { mutableStateOf(false) }
     var shareTurnBlock by remember { mutableStateOf<VisibleChatBlock?>(null) }
     var outlineSheetOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(jumpToken) { outlineSheetOpen = false; location = null }
 
     val showAgentTerminal = agentTerminalVisible &&
         agentTerminal != null &&
@@ -492,7 +488,11 @@ internal fun ChatScreen(
                         } else {
                             null
                         },
-                        onOpenOutline = { outlineSheetOpen = true },
+                        onOpenOutline = {
+                            readingState.followsTail = false
+                            viewModel.beginInspection(hideTranscript = false)
+                            outlineSheetOpen = true
+                        },
                         onRename = { renameDialogOpen = true },
                         translateInputEnabled = state.header.translateInput,
                         // Web parity: offered when the hub has a provider, or to

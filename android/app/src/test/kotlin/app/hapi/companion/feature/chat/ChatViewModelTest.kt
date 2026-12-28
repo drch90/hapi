@@ -717,6 +717,44 @@ class ChatViewModelTest {
     }
 
     @Test
+    fun `outline inspection pauses read tracking without blocking bounded history paging`() = runTest {
+        val h = Harness(this, ScriptedTransport(listOf("ok")))
+        h.sessionStore.summaries.value = listOf(summary(updatedAt = 500).copy(contentRevision = 4))
+        h.api.tailResponses += MessagesResponse(
+            listOf(agentMessage("new", 10, 10_000, "new")),
+            page("latest", true, nextBeforeAt = 10_000, nextBeforeSeq = 10).copy(readThroughRevision = 3),
+        )
+        h.api.beforePage = MessagesResponse(
+            listOf(agentMessage("older", 9, 9_000, "older")),
+            page("before", true, nextBeforeAt = 9_000, nextBeforeSeq = 9),
+        )
+        h.viewModel.start()
+        val loaded = h.viewModel.uiState.first { it.blocks.isNotEmpty() && !it.isSyncingTail && it.readThroughRevision == 3L }
+        runCurrent()
+
+        h.viewModel.beginInspection(hideTranscript = false)
+        h.viewModel.loadOlderForOutline()
+        val paged = h.viewModel.uiState.first { it.historyVersion == 1L }
+        h.viewModel.historyLaidOut(paged.historyVersion, madeProgress = true)
+        runCurrent()
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(1, h.api.queries.value.filterIsInstance<MessagesQuery.Before>().size)
+        assertEquals(listOf("older", "new"), h.messageWindows.open(SESSION_ID).state.value.messages.map { it.id })
+
+        h.viewModel.markDisplayed(loaded.readThroughRevision, loaded.renderedReadState)
+        runCurrent()
+        assertEquals(0L, h.lastSeenStore.lastSeenAt(SESSION_ID))
+
+        h.viewModel.dismissOutlinePaging()
+        h.viewModel.readingViewportChanged(followsTail = true, needsOlder = false)
+        runCurrent()
+        h.viewModel.markDisplayed(loaded.readThroughRevision, loaded.renderedReadState)
+        h.lastSeenStore.state.first { it.lastSeen[SESSION_ID] == 3L }
+        h.viewModel.stop()
+    }
+
+    @Test
     fun `dismissing the outline drops the page it asked for that has not landed`() = runTest {
         val h = Harness(this, ScriptedTransport(listOf("ok")))
         h.api.tailResponses += MessagesResponse(

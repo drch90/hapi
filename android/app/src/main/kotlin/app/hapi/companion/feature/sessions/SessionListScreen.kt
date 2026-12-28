@@ -1061,6 +1061,7 @@ internal fun SessionActionsSheet(
     /** Cursor probe-unverified hint — entry stays enabled with a caveat. */
     reopenHint: String? = null,
 ) {
+    val summary = row.summary
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Text(
             text = row.title,

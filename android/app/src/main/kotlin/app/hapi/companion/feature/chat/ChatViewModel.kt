@@ -807,12 +807,14 @@ class ChatViewModel(
     }
 
     @MainThread
-    internal fun beginInspection() {
+    internal fun beginInspection(hideTranscript: Boolean = true) {
         jumpJob?.cancel()
         jumpJob = null
         mutableJumpingLatest.value = false
         readingViewportChanged(followsTail = false, needsOlder = false)
-        setTranscriptVisible(false)
+        // The outline pauses tail-following but still pages the transcript.
+        // Full-screen inspectors suspend transcript work until navigation back.
+        if (hideTranscript) setTranscriptVisible(false)
     }
     private var historyPumpScheduled = false
     private var lastHistoryLayout: Pair<Long, Boolean>? = null
