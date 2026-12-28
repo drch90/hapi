@@ -35,7 +35,11 @@ class ChatMediaCardsTest {
 
     @Test fun audioVideoAndFilesWaitForExplicitDownload() {
         val fetches = AtomicInteger()
-        val media = ChatMedia(null, downloadMedia = { _, _ -> fetches.incrementAndGet(); Unit }) { null }
+        val media = ChatMedia(
+            imageLoader = null,
+            generatedImageUrl = { null },
+            downloadMedia = { _, _ -> fetches.incrementAndGet(); Unit },
+        )
         compose.setContent {
             HapiTheme { CompositionLocalProvider(LocalChatMedia provides media) {
                 Column {
@@ -53,10 +57,14 @@ class ChatMediaCardsTest {
 
     @Test fun failedFileTransferCanRetryAndThenSave() {
         val fetches = AtomicInteger()
-        val media = ChatMedia(null, downloadMedia = { _, target ->
-            if (fetches.incrementAndGet() == 1) throw java.io.IOException("Offline")
-            target.writeText("downloaded contents")
-        }) { null }
+        val media = ChatMedia(
+            imageLoader = null,
+            generatedImageUrl = { null },
+            downloadMedia = { _, target ->
+                if (fetches.incrementAndGet() == 1) throw java.io.IOException("Offline")
+                target.writeText("downloaded contents")
+            },
+        )
         compose.setContent { HapiTheme { CompositionLocalProvider(LocalChatMedia provides media) {
             GeneratedImageBlockView(block("report", "application/pdf"))
         } } }
@@ -77,7 +85,11 @@ class ChatMediaCardsTest {
             putShort(2.toShort()); putShort(16.toShort()); put("data".toByteArray()); putInt(samples * 2)
         }.array()
         val shown = mutableStateOf(true)
-        val media = ChatMedia(null, downloadMedia = { _, target -> target.writeBytes(wav) }) { null }
+        val media = ChatMedia(
+            imageLoader = null,
+            generatedImageUrl = { null },
+            downloadMedia = { _, target -> target.writeBytes(wav) },
+        )
         compose.setContent { HapiTheme { CompositionLocalProvider(LocalChatMedia provides media) {
             if (shown.value) GeneratedImageBlockView(block("audio", "audio/wav"))
         } } }
@@ -122,7 +134,7 @@ class ChatMediaCardsTest {
             ChatAttachment("one", "first.png", "image/png", 100.0, "one", preview),
             ChatAttachment("two", "second.png", "image/png", 100.0, "two", preview),
         ), null, null, null)
-        val media = ChatMedia(null) { null }
+        val media = ChatMedia(imageLoader = null, generatedImageUrl = { null })
         compose.setContent { HapiTheme { ChatImageGallery(listOf(user), media) { UserTextBlockView(user) } } }
         compose.waitUntil(5_000) { compose.onAllNodesWithContentDescription("first.png").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithContentDescription("first.png").performClick()
