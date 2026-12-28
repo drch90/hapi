@@ -162,7 +162,9 @@ are cancelled; there are no PR, scheduled, release, bot or other-platform jobs.
 The build job validates the fixed signing key, compiles the app, unit tests
 and instrumentation tests, then runs protocol/data/app unit tests and lint.
 Only successful preflight proceeds to debug APK assembly. Before upload,
-the workflow checks the APK's signature, application ID and version code.
+the workflow checks the APK's signature, application ID, version code and
+HTTP hub policy in the packaged manifest. Build variants must retain the
+main manifest's cleartext allowance without a network-security override.
 There is no emulator job or instrumentation APK artifact; successful CI does
 not verify device behavior.
 

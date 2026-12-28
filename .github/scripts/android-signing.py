@@ -105,6 +105,25 @@ def compile_verifier(output):
     run(['javac', '--class-path', str(binaries / 'lib/apksigner.jar'), '-d', str(output), str(VERIFIER_SOURCE)])
 
 
+def verify_http_hub_policy(manifest):
+    """Check the packaged manifest, including overlays merged by Android."""
+    attributes = {}
+    for line in manifest.splitlines():
+        match = re.match(
+            r'\s*A: (?:android:|http://schemas\.android\.com/apk/res/android:)'
+            r'(usesCleartextTraffic|networkSecurityConfig)(?:\(0x[0-9a-fA-F]+\))?=(.*)',
+            line,
+        )
+        if match:
+            attributes[match.group(1)] = match.group(2).strip()
+    # On API 24+, a network security config takes precedence over the flag.
+    # This fork intentionally uses the main manifest for every HTTP hub.
+    if 'networkSecurityConfig' in attributes:
+        raise ValueError('APK network security config overrides the fork HTTP hub policy')
+    if not re.match(r'^(?:true|\(type 0x12\)0x(?:ffffffff|1))(?:\s|$)', attributes.get('usesCleartextTraffic', '')):
+        raise ValueError('APK does not allow HTTP hubs through usesCleartextTraffic')
+
+
 def verify(apk, version_code, source_sha, report, verifier_classes):
     if not 0 < version_code <= 2100000000:
         raise ValueError('Invalid APK version code')
@@ -118,14 +137,17 @@ def verify(apk, version_code, source_sha, report, verifier_classes):
     package = re.search(r"^package: name='([^']+)' versionCode='(\d+)'", badging, re.MULTILINE)
     if not package or package.group(1) != PACKAGE or int(package.group(2)) != version_code:
         raise ValueError('APK package or version code differs from the expected update identity')
+    manifest = run([str(binaries / 'aapt2'), 'dump', 'xmltree', '--file', 'AndroidManifest.xml', str(apk)]).decode()
+    verify_http_hub_policy(manifest)
     report.write_text(json.dumps({
         'packageName': PACKAGE,
         'versionCode': version_code,
         'sourceSha': source_sha,
         'certificateSha256': expected,
         'apkSha256': hashlib.sha256(apk.read_bytes()).hexdigest(),
+        'httpHubsAllowed': True,
     }, indent=2) + '\n')
-    print(f'Verified {PACKAGE}, versionCode={version_code}, certificate={expected}')
+    print(f'Verified {PACKAGE}, versionCode={version_code}, certificate={expected}, HTTP hubs allowed')
 
 
 def main():

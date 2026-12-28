@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Everything the app does rides HTTPS to the paired hub. -->
+    <!-- Connect to the operator's paired HTTP or HTTPS hub. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
@@ -29,8 +29,8 @@
         android:name="android.hardware.microphone"
         android:required="false" />
 
-    <!-- Paired hubs must use HTTPS. Keep the platform cleartext deny in
-         addition to URL validation so future transports cannot regress it. -->
+    <!-- This fork supports HTTP hubs, including LAN origins. Build variants
+         must preserve this policy instead of adding a loopback-only override. -->
     <application
         android:name=".HapiApp"
         android:allowBackup="true"
