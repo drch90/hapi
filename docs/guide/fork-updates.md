@@ -14,7 +14,7 @@ is retained at `backup/pre-upstream-v0.37.5-20261228`.
 
 All 92 files added locally relative to v0.37.2 remain. The merge preserves
 the local extensions and both histories. The merge and Android follow-up
-fixes were pushed; Android APK run 84 passed on `2d9ee601`, as recorded
+fixes were pushed; Android APK run 85 passed on `0c8b0a1b`, as recorded
 below. No production hub or runner was restarted.
 
 ### Integrated changes
@@ -44,7 +44,7 @@ checks were reused where their code and dependencies were unchanged.
 | Browser | 286 Chromium scenarios passed. Thirteen export/download scenarios stop at `download.saveAs: canceled`; the same cancellation reproduces on a standalone one-button page with no HAPI code, including without revoking its Blob URL. A focused rerun reproduced the limitation. |
 | Production build | CLI, Web, PWA service worker, embedded assets, hub and the documentation site passed with `NODE_ENV=production`. |
 | Android static inspection | Reviewed API implementations, test doubles, callbacks and conflict resolutions. No new parser errors remain relative to the two parent sources; known parser limitations were inspected separately. All four locales have 1,131 matching resource keys, valid XML, matching placeholders and no duplicate names. Resource references resolve; duplicate declarations and the duplicate Pi selection field were reconciled. |
-| Android remote preflight and APK | [Actions run 84](https://github.com/drch90/hapi/actions/runs/52311134769) passed on `2d9ee601`: app, unit-test and instrumentation-test sources compiled; all 645 protocol, 390 data and 1,636 app tests passed. Lint passed with 147 warnings and no errors. APK assembly, identity, version code 84 and fixed certificate verification passed before upload. |
+| Android remote preflight and APK | [Actions run 85](https://github.com/drch90/hapi/actions/runs/52315218025) passed on `0c8b0a1b`: app, unit-test and instrumentation-test sources compiled; all 645 protocol, 390 data and 1,636 app tests passed. Lint passed with 149 warnings and no errors. APK assembly, identity, version code 85, fixed certificate and packaged HTTP policy verification passed before upload. All 10 Python packaging-helper tests passed locally and in CI. |
 
 The unchanged difftastic binary requires `GLIBC_2.32`, `GLIBC_2.33` and
 `GLIBC_2.34`; this host provides glibc 2.31. Three Cursor file-permission cases
@@ -62,15 +62,25 @@ device behavior and iOS native builds/tests remain unverified.
 
 ### Android APK
 
-Run 84 produced the
-[signed APK artifact](https://github.com/drch90/hapi/actions/runs/52311134769/artifacts/18056053010)
-from `2d9ee601`, with version **0.37.5-dev.2d9ee601** and version code **84**.
+Run 85 produced the
+[signed APK artifact](https://github.com/drch90/hapi/actions/runs/52315218025/artifacts/18059271601)
+from `0c8b0a1b`, with version **0.37.5-dev.0c8b0a1b** and version code **85**.
 It retains `run.hapi.companion` and the fixed signing certificate, allowing an
 update over earlier APKs with that signing identity. The archive contains
 `app-debug.apk` and `signing.json` and is retained until January 4, 2027.
 The downloaded archive matches GitHub's published digest; the APK hash and
 certificate in its signing report match the downloaded APK and committed
 public certificate fingerprint.
+
+Build 84 passed its unit/lint checks, but an upstream debug network-security
+overlay only allowed cleartext on loopback, overriding the fork's HTTP
+manifest flag. HTTP LAN hubs were blocked before receiving an SSE response,
+displaying a persistent stream error. The transport tests used the permitted
+loopback address, so they did not detect this packaged configuration error.
+`0c8b0a1b` removes the overlay. Pre-upload verification now checks the actual
+APK manifest and rejects a missing HTTP allowance or an overriding network
+security config. Build 85's downloaded binary manifest was also inspected:
+cleartext is allowed and the blocking override and resource are absent.
 
 Remote preflight exposed integration issues beyond static inspection:
 the SSE token-refresh guard needed to honor the local background notification
